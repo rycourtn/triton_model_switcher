@@ -1,0 +1,29 @@
+# --- LLM Models and Engines (CRITICAL) ---
+# Ignore raw HuggingFace model directories
+models/
+# Ignore the generated TensorRT engine directories
+*_trt/
+# Ignore any loose engine files
+*.engine
+*.plan
+
+# --- Python Environment ---
+.venv/
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info/
+.python-version
+uv.lock
+
+# --- VS Code & IDEs ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# --- Docker & Logs ---
+*.log
+.dockerconfig

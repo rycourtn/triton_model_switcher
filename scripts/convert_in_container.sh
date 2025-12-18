@@ -70,7 +70,7 @@ except Exception as e:
     exit(1)
 "
     
-    # Triton Config
+    # Triton Config - includes tokenizer_dir for proper inference
     cat > "${MODELS_DIR}/${sanitized_name}/config.pbtxt" << EOF
 name: "${sanitized_name}"
 backend: "tensorrtllm"
@@ -84,6 +84,18 @@ parameters {
   key: "gpt_model_path"
   value: { string_value: "/models/${sanitized_name}/1" }
 }
+parameters {
+  key: "tokenizer_dir"
+  value: { string_value: "/models/${model_name}" }
+}
+parameters {
+  key: "guided_decoding_backend"
+  value: { string_value: "" }
+}
+parameters {
+  key: "xgrammar_tokenizer_info_path"
+  value: { string_value: "" }
+}
 EOF
 
     echo "[SUCCESS] Model converted: ${sanitized_name}"
@@ -93,3 +105,5 @@ EOF
 # Run conversions
 convert_model "Llama-3.1-8B-Instruct"
 convert_model "Mistral-7B-Instruct-v0.3"
+
+echo "[INFO] All conversions complete!"

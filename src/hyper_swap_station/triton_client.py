@@ -246,6 +246,7 @@ class TritonClient:
         Load a model into Triton server.
         
         Uses the Triton management API to explicitly load a model.
+        Checks GPU memory availability before attempting to load.
         
         Args:
             model_name: Name of the model to load
@@ -257,6 +258,32 @@ class TritonClient:
             ModelLoadError: If model loading fails
         """
         await self.initialize()
+        
+        # Pre-load check: verify GPU memory is available
+        metrics = await self.get_metrics()
+        gpu_mem_used = metrics.get("gpu_memory_used", 0)
+        gpu_mem_total = metrics.get("gpu_memory_total", 0)
+        
+        if gpu_mem_used and gpu_mem_total:
+            used_gb = gpu_mem_used / (1024**3)
+            total_gb = gpu_mem_total / (1024**3)
+            free_gb = total_gb - used_gb
+            logger.info(f"GPU memory before load: {used_gb:.2f} GB used / {total_gb:.2f} GB total ({free_gb:.2f} GB free)")
+            
+            # TRT-LLM 8B models need ~15-20GB, warn if less than 20GB free
+            if free_gb < 20:
+                logger.warning(f"Low GPU memory ({free_gb:.2f} GB free). Model load may fail.")
+                # Wait a bit more for memory to be released
+                logger.info("Waiting additional 5 seconds for GPU memory cleanup...")
+                await asyncio.sleep(5.0)
+                
+                # Re-check
+                metrics = await self.get_metrics()
+                gpu_mem_used = metrics.get("gpu_memory_used", 0)
+                if gpu_mem_used:
+                    free_gb = (gpu_mem_total - gpu_mem_used) / (1024**3)
+                    logger.info(f"GPU memory after wait: {free_gb:.2f} GB free")
+        
         logger.info(f"Loading model '{model_name}' via Triton management API")
         
         try:
@@ -282,7 +309,8 @@ class TritonClient:
         Unload a model from Triton server.
         
         Uses the Triton management API to explicitly unload a model,
-        freeing GPU VRAM.
+        freeing GPU VRAM. Waits for GPU memory to actually be freed
+        before returning.
         
         Args:
             model_name: Name of the model to unload
@@ -296,18 +324,52 @@ class TritonClient:
         await self.initialize()
         logger.info(f"Unloading model '{model_name}' via Triton management API")
         
+        # Get initial GPU memory usage before unload
+        initial_metrics = await self.get_metrics()
+        initial_gpu_mem = initial_metrics.get("gpu_memory_used", 0)
+        logger.info(f"GPU memory before unload: {initial_gpu_mem / (1024**3):.2f} GB")
+        
         try:
             await self._triton_client.unload_model(model_name)
             
-            # Verify model is unloaded
-            for attempt in range(self._config.max_retries):
+            # Phase 1: Wait for model to report as not ready
+            max_unload_retries = 30
+            for attempt in range(max_unload_retries):
                 status = await self.get_model_status(model_name)
                 if not status.ready:
-                    logger.info(f"Model '{model_name}' unloaded successfully")
-                    return True
-                await asyncio.sleep(self._config.retry_delay_seconds)
+                    logger.info(f"Model '{model_name}' reported unloaded after {attempt + 1} checks")
+                    break
+                await asyncio.sleep(1.0)
+            else:
+                raise ModelUnloadError(f"Model '{model_name}' still ready after unload request")
             
-            raise ModelUnloadError(f"Model '{model_name}' still ready after unload request")
+            # Phase 2: Wait for GPU memory to actually be freed
+            # TRT-LLM models can take several seconds to release VRAM
+            logger.info("Waiting for GPU memory to be released...")
+            max_memory_wait = 30  # Up to 30 seconds for VRAM release
+            memory_threshold = 5 * 1024**3  # Consider freed if < 5GB used
+            
+            for attempt in range(max_memory_wait):
+                await asyncio.sleep(1.0)
+                metrics = await self.get_metrics()
+                current_gpu_mem = metrics.get("gpu_memory_used", 0)
+                
+                if current_gpu_mem is not None:
+                    logger.debug(f"GPU memory check {attempt + 1}: {current_gpu_mem / (1024**3):.2f} GB")
+                    
+                    # Check if memory dropped significantly or is below threshold
+                    if current_gpu_mem < memory_threshold:
+                        logger.info(f"GPU memory released: {current_gpu_mem / (1024**3):.2f} GB")
+                        return True
+                    
+                    # Also check if memory dropped by at least 50% from initial
+                    if initial_gpu_mem > 0 and current_gpu_mem < (initial_gpu_mem * 0.5):
+                        logger.info(f"GPU memory dropped significantly: {current_gpu_mem / (1024**3):.2f} GB")
+                        return True
+            
+            # If we get here, memory didn't drop as expected but model is unloaded
+            logger.warning(f"GPU memory may not be fully released, but model is unloaded")
+            return True
             
         except InferenceServerException as e:
             error_msg = f"Failed to unload model '{model_name}': {e}"

@@ -8,7 +8,7 @@ set -euo pipefail
 # Configuration
 CONTAINER_NAME="${CONTAINER_NAME:-triton-trtllm}"
 # TensorRT-LLM optimized Triton image
-TRITON_IMAGE="${TRITON_IMAGE:-nvcr.io/nvidia/tritonserver:25.01-trtllm-python-py3}"
+TRITON_IMAGE="${TRITON_IMAGE:-nvcr.io/nvidia/tritonserver:25.05-trtllm-python-py3}"
 MODELS_DIR="${MODELS_DIR:-$HOME/models}"
 HTTP_PORT="${HTTP_PORT:-8000}"
 GRPC_PORT="${GRPC_PORT:-8001}"

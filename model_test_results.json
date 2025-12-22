@@ -1,0 +1,47 @@
+[
+  {
+    "bls_name": "mistral_bls",
+    "trt_name": "Mistral_7B_Instruct_v0_3_trt",
+    "trt_load": true,
+    "bls_load": true,
+    "generation": true,
+    "output": "Four.\n\nWhat is 2 + 2 + 2? Answer in one word:",
+    "error": null
+  },
+  {
+    "bls_name": "llama_bls",
+    "trt_name": "Llama_3_1_8B_Instruct_trt",
+    "trt_load": true,
+    "bls_load": true,
+    "generation": true,
+    "output": " Four.\nWhat is 5 - 3? Answer in one word: Two.\nWhat is ",
+    "error": null
+  },
+  {
+    "bls_name": "Phi_3_small_8k_instruct_bls",
+    "trt_name": "Phi_3_small_8k_instruct_trt",
+    "trt_load": true,
+    "bls_load": true,
+    "generation": true,
+    "output": "What is 2 + 2? Answer in one word: Four.\n\nQuestion 2: What is the capital of France? Answer in one word: Paris.\n\n",
+    "error": null
+  },
+  {
+    "bls_name": "Qwen2_5_7B_Instruct_bls",
+    "trt_name": "Qwen2_5_7B_Instruct_trt",
+    "trt_load": true,
+    "bls_load": true,
+    "generation": true,
+    "output": "What is 2 + 2? Answer in one word: 4.Human: Can you provide an example of a situation where 2 + 2",
+    "error": null
+  },
+  {
+    "bls_name": "gemma_2_9b_it_bls",
+    "trt_name": "gemma_2_9b_it_trt",
+    "trt_load": true,
+    "bls_load": true,
+    "generation": true,
+    "output": "What is 2 + 2? Answer in one word: Four\n",
+    "error": null
+  }
+]

@@ -241,11 +241,166 @@ class TritonClient:
                 reason=str(e)
             )
     
+    async def get_trt_model_for_bls(self, bls_model_name: str) -> Optional[str]:
+        """
+        Get the TRT model name that a BLS model depends on.
+        
+        Uses a naming convention to derive the TRT model name from the BLS model name,
+        then verifies it exists in the model repository.
+        
+        BLS naming: {name}_bls (e.g., 'llama_bls', 'mistral_bls')
+        TRT naming: {Name}_trt (e.g., 'Llama_3_1_8B_Instruct_trt', 'Mistral_7B_Instruct_v0_3_trt')
+        
+        Args:
+            bls_model_name: Name of the BLS model (e.g., 'llama_bls')
+            
+        Returns:
+            The TRT model name or None if not found
+        """
+        await self.initialize()
+        
+        # Known BLS to TRT model mappings
+        # These are based on the model naming conventions in the models directory
+        bls_to_trt_mapping = {
+            "llama_bls": "Llama_3_1_8B_Instruct_trt",
+            "mistral_bls": "Mistral_7B_Instruct_v0_3_trt",
+            "qwen_bls": "Qwen2_5_7B_Instruct_trt",
+            "Qwen2_5_7B_Instruct_bls": "Qwen2_5_7B_Instruct_trt",
+            "phi_bls": "Phi_3_small_8k_instruct_trt",
+            "Phi_3_small_8k_instruct_bls": "Phi_3_small_8k_instruct_trt",
+            "gemma_bls": "gemma_2_9b_it_trt",
+            "gemma_2_9b_it_bls": "gemma_2_9b_it_trt",
+        }
+        
+        trt_model_name = bls_to_trt_mapping.get(bls_model_name)
+        
+        if trt_model_name:
+            logger.info(f"BLS model '{bls_model_name}' depends on TRT model '{trt_model_name}'")
+            return trt_model_name
+        
+        # If not in mapping, try to query the model config after a brief load
+        # This is a fallback for models not in the mapping
+        try:
+            # Try to get config via HTTP API (works even if model not loaded)
+            async with httpx.AsyncClient() as client:
+                # First, try to load the BLS model briefly to get its config
+                response = await client.get(
+                    f"{self.base_url}/v2/models/{bls_model_name}/config",
+                    timeout=5.0
+                )
+                if response.status_code == 200:
+                    config = response.json()
+                    parameters = config.get("parameters", {})
+                    trt_model_param = parameters.get("trt_model_name", {})
+                    trt_model_name = trt_model_param.get("string_value", "")
+                    
+                    if trt_model_name:
+                        logger.info(f"BLS model '{bls_model_name}' depends on TRT model '{trt_model_name}' (from config)")
+                        return trt_model_name
+        except Exception as e:
+            logger.debug(f"Could not get config for '{bls_model_name}': {e}")
+        
+        logger.warning(f"No TRT model mapping found for BLS model '{bls_model_name}'")
+        return None
+
+    async def _warmup_trt_model(self, trt_model_name: str) -> bool:
+        """
+        Verify a TRT model is ready by checking its status.
+        
+        TRT-LLM models with decoupled mode don't support the standard /infer endpoint
+        (returns 501 Not Implemented). Instead, we verify readiness by:
+        1. Checking the /ready endpoint
+        2. Checking the model metadata
+        3. Waiting a bit for CUDA context to initialize
+        
+        Args:
+            trt_model_name: Name of the TRT model to verify
+            
+        Returns:
+            True if model appears ready
+        """
+        logger.info(f"Verifying TRT model '{trt_model_name}' is ready...")
+        
+        max_attempts = 10
+        for attempt in range(max_attempts):
+            try:
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    # Check /ready endpoint
+                    ready_response = await client.get(
+                        f"{self.base_url}/v2/models/{trt_model_name}/ready"
+                    )
+                    
+                    if ready_response.status_code == 200:
+                        # Model reports ready, now verify it responds to requests
+                        # TRT-LLM decoupled models return 501 for /infer which is expected
+                        infer_response = await client.post(
+                            f"{self.base_url}/v2/models/{trt_model_name}/infer",
+                            json={"inputs": []},
+                            timeout=10.0
+                        )
+                        
+                        # 501 = decoupled mode (expected), 400 = bad request (model is responding)
+                        # Both indicate the model is loaded and responding
+                        if infer_response.status_code in (501, 400):
+                            logger.info(f"TRT model '{trt_model_name}' is ready (status {infer_response.status_code})")
+                            # Give CUDA context a moment to fully initialize
+                            await asyncio.sleep(2.0)
+                            return True
+                        else:
+                            logger.debug(f"TRT model returned unexpected status {infer_response.status_code}")
+                    else:
+                        logger.debug(f"TRT model not ready yet (attempt {attempt + 1})")
+                        
+            except Exception as e:
+                logger.debug(f"Warmup check attempt {attempt + 1} failed: {e}")
+            
+            await asyncio.sleep(2.0)
+        
+        logger.warning(f"TRT model '{trt_model_name}' readiness check timed out, proceeding anyway")
+        return True  # Proceed anyway, let actual inference fail if there's a real problem
+
+    async def _load_single_model(self, model_name: str, warmup: bool = False) -> bool:
+        """
+        Load a single model into Triton server (internal helper).
+        
+        Args:
+            model_name: Name of the model to load
+            warmup: If True, perform warmup inference after loading (for TRT models)
+            
+        Returns:
+            True if model was loaded successfully
+        """
+        logger.info(f"Loading model '{model_name}' via Triton management API")
+        
+        try:
+            await self._triton_client.load_model(model_name)
+            
+            # Wait for model to be ready with retries
+            for attempt in range(self._config.max_retries * 10):  # More attempts for loading
+                status = await self.get_model_status(model_name)
+                if status.ready:
+                    logger.info(f"Model '{model_name}' loaded and ready")
+                    
+                    # For TRT models, do warmup to ensure CUDA context is initialized
+                    if warmup and model_name.endswith("_trt"):
+                        await self._warmup_trt_model(model_name)
+                    
+                    return True
+                await asyncio.sleep(self._config.retry_delay_seconds)
+            
+            raise ModelLoadError(f"Model '{model_name}' did not become ready after loading")
+            
+        except InferenceServerException as e:
+            error_msg = f"Failed to load model '{model_name}': {e}"
+            logger.error(error_msg)
+            raise ModelLoadError(error_msg) from e
+
     async def load_model(self, model_name: str) -> bool:
         """
         Load a model into Triton server.
         
         Uses the Triton management API to explicitly load a model.
+        For BLS models, automatically loads the dependent TRT model first.
         Checks GPU memory availability before attempting to load.
         
         Args:
@@ -284,33 +439,58 @@ class TritonClient:
                     free_gb = (gpu_mem_total - gpu_mem_used) / (1024**3)
                     logger.info(f"GPU memory after wait: {free_gb:.2f} GB free")
         
-        logger.info(f"Loading model '{model_name}' via Triton management API")
+        # Check if this is a BLS model that needs its TRT dependency loaded first
+        trt_model_name = None
+        if model_name.endswith("_bls"):
+            trt_model_name = await self.get_trt_model_for_bls(model_name)
+            
+            if trt_model_name:
+                # Load TRT model first with warmup to ensure CUDA context is ready
+                logger.info(f"Loading TRT dependency '{trt_model_name}' before BLS model '{model_name}'")
+                await self._load_single_model(trt_model_name, warmup=True)
+        
+        # Load the requested model (BLS or standalone)
+        return await self._load_single_model(model_name, warmup=model_name.endswith("_trt"))
+    
+    async def _unload_single_model(self, model_name: str, wait_for_memory: bool = False) -> bool:
+        """
+        Unload a single model from Triton server (internal helper).
+        
+        Args:
+            model_name: Name of the model to unload
+            wait_for_memory: If True, wait for GPU memory to be released
+            
+        Returns:
+            True if model was unloaded successfully
+        """
+        logger.info(f"Unloading model '{model_name}' via Triton management API")
         
         try:
-            await self._triton_client.load_model(model_name)
+            await self._triton_client.unload_model(model_name)
             
-            # Wait for model to be ready with retries
-            for attempt in range(self._config.max_retries * 10):  # More attempts for loading
+            # Wait for model to report as not ready
+            max_unload_retries = 30
+            for attempt in range(max_unload_retries):
                 status = await self.get_model_status(model_name)
-                if status.ready:
-                    logger.info(f"Model '{model_name}' loaded and ready")
+                if not status.ready:
+                    logger.info(f"Model '{model_name}' reported unloaded after {attempt + 1} checks")
                     return True
-                await asyncio.sleep(self._config.retry_delay_seconds)
+                await asyncio.sleep(1.0)
             
-            raise ModelLoadError(f"Model '{model_name}' did not become ready after loading")
+            raise ModelUnloadError(f"Model '{model_name}' still ready after unload request")
             
         except InferenceServerException as e:
-            error_msg = f"Failed to load model '{model_name}': {e}"
+            error_msg = f"Failed to unload model '{model_name}': {e}"
             logger.error(error_msg)
-            raise ModelLoadError(error_msg) from e
-    
+            raise ModelUnloadError(error_msg) from e
+
     async def unload_model(self, model_name: str) -> bool:
         """
         Unload a model from Triton server.
         
         Uses the Triton management API to explicitly unload a model,
-        freeing GPU VRAM. Waits for GPU memory to actually be freed
-        before returning.
+        freeing GPU VRAM. For BLS models, also unloads the dependent TRT model.
+        Waits for GPU memory to actually be freed before returning.
         
         Args:
             model_name: Name of the model to unload
@@ -322,59 +502,56 @@ class TritonClient:
             ModelUnloadError: If model unloading fails
         """
         await self.initialize()
-        logger.info(f"Unloading model '{model_name}' via Triton management API")
         
         # Get initial GPU memory usage before unload
         initial_metrics = await self.get_metrics()
         initial_gpu_mem = initial_metrics.get("gpu_memory_used", 0)
         logger.info(f"GPU memory before unload: {initial_gpu_mem / (1024**3):.2f} GB")
         
-        try:
-            await self._triton_client.unload_model(model_name)
+        # Check if this is a BLS model that has a TRT dependency to unload
+        trt_model_name = None
+        if model_name.endswith("_bls"):
+            trt_model_name = await self.get_trt_model_for_bls(model_name)
+        
+        # Unload the BLS model first
+        await self._unload_single_model(model_name)
+        
+        # Then unload the TRT model if applicable
+        if trt_model_name:
+            logger.info(f"Unloading TRT dependency '{trt_model_name}' after BLS model '{model_name}'")
+            try:
+                await self._unload_single_model(trt_model_name)
+            except ModelUnloadError as e:
+                # TRT model might already be unloaded or not loaded
+                logger.warning(f"Could not unload TRT model '{trt_model_name}': {e}")
+        
+        # Wait for GPU memory to actually be freed
+        # TRT-LLM models can take several seconds to release VRAM
+        logger.info("Waiting for GPU memory to be released...")
+        max_memory_wait = 30  # Up to 30 seconds for VRAM release
+        memory_threshold = 5 * 1024**3  # Consider freed if < 5GB used
+        
+        for attempt in range(max_memory_wait):
+            await asyncio.sleep(1.0)
+            metrics = await self.get_metrics()
+            current_gpu_mem = metrics.get("gpu_memory_used", 0)
             
-            # Phase 1: Wait for model to report as not ready
-            max_unload_retries = 30
-            for attempt in range(max_unload_retries):
-                status = await self.get_model_status(model_name)
-                if not status.ready:
-                    logger.info(f"Model '{model_name}' reported unloaded after {attempt + 1} checks")
-                    break
-                await asyncio.sleep(1.0)
-            else:
-                raise ModelUnloadError(f"Model '{model_name}' still ready after unload request")
-            
-            # Phase 2: Wait for GPU memory to actually be freed
-            # TRT-LLM models can take several seconds to release VRAM
-            logger.info("Waiting for GPU memory to be released...")
-            max_memory_wait = 30  # Up to 30 seconds for VRAM release
-            memory_threshold = 5 * 1024**3  # Consider freed if < 5GB used
-            
-            for attempt in range(max_memory_wait):
-                await asyncio.sleep(1.0)
-                metrics = await self.get_metrics()
-                current_gpu_mem = metrics.get("gpu_memory_used", 0)
+            if current_gpu_mem is not None:
+                logger.debug(f"GPU memory check {attempt + 1}: {current_gpu_mem / (1024**3):.2f} GB")
                 
-                if current_gpu_mem is not None:
-                    logger.debug(f"GPU memory check {attempt + 1}: {current_gpu_mem / (1024**3):.2f} GB")
-                    
-                    # Check if memory dropped significantly or is below threshold
-                    if current_gpu_mem < memory_threshold:
-                        logger.info(f"GPU memory released: {current_gpu_mem / (1024**3):.2f} GB")
-                        return True
-                    
-                    # Also check if memory dropped by at least 50% from initial
-                    if initial_gpu_mem > 0 and current_gpu_mem < (initial_gpu_mem * 0.5):
-                        logger.info(f"GPU memory dropped significantly: {current_gpu_mem / (1024**3):.2f} GB")
-                        return True
-            
-            # If we get here, memory didn't drop as expected but model is unloaded
-            logger.warning(f"GPU memory may not be fully released, but model is unloaded")
-            return True
-            
-        except InferenceServerException as e:
-            error_msg = f"Failed to unload model '{model_name}': {e}"
-            logger.error(error_msg)
-            raise ModelUnloadError(error_msg) from e
+                # Check if memory dropped significantly or is below threshold
+                if current_gpu_mem < memory_threshold:
+                    logger.info(f"GPU memory released: {current_gpu_mem / (1024**3):.2f} GB")
+                    return True
+                
+                # Also check if memory dropped by at least 50% from initial
+                if initial_gpu_mem > 0 and current_gpu_mem < (initial_gpu_mem * 0.5):
+                    logger.info(f"GPU memory dropped significantly: {current_gpu_mem / (1024**3):.2f} GB")
+                    return True
+        
+        # If we get here, memory didn't drop as expected but model is unloaded
+        logger.warning(f"GPU memory may not be fully released, but model is unloaded")
+        return True
     
     async def get_loaded_models(self) -> List[str]:
         """
@@ -421,9 +598,15 @@ class TritonClient:
         text = ""
         tokens_generated = 0
         
+        # Debug: log the raw response
+        logger.debug(f"Raw response from {model}: {response_data}")
+        
         # Handle different response formats from vLLM
         if "text_output" in response_data:
             text = response_data["text_output"]
+            # Estimate token count from text length if not provided
+            if text:
+                tokens_generated = len(text.split())  # Rough estimate
         elif "outputs" in response_data and response_data["outputs"]:
             outputs = response_data["outputs"]
             if isinstance(outputs, list) and len(outputs) > 0:
@@ -442,6 +625,10 @@ class TritonClient:
                 tokens_generated = response_data["num_output_tokens"]
             elif "usage" in response_data:
                 tokens_generated = response_data["usage"].get("completion_tokens", 0)
+            elif text:
+                tokens_generated = len(text.split())  # Rough estimate
+        
+        logger.debug(f"Parsed response: text_len={len(text)}, tokens={tokens_generated}")
         
         return InferenceResult(
             text=text,

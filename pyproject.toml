@@ -9,6 +9,7 @@ dependencies = [
     "httpx>=0.28.1",
     "huggingface-hub>=1.2.3",
     "pydantic>=2.12.5",
+    "requests>=2.32.5",
     "tritonclient[all]>=2.63.0",
     "uvicorn>=0.38.0",
 ]

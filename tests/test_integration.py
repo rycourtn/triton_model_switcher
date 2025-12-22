@@ -93,25 +93,33 @@ class TestHealthCheckCoordination:
     
     def test_health_returns_503_when_warmup_not_complete(self):
         """Test health check returns 503 when warmup sentinel doesn't exist."""
-        # Ensure sentinel doesn't exist
-        if WARMUP_SENTINEL_FILE.exists():
-            WARMUP_SENTINEL_FILE.unlink()
-        
+        # Set system state directly to simulate warmup not complete
         system_state.warmup_complete = False
         system_state.ready_for_requests = False
         
-        client = TestClient(app)
-        response = client.get("/health")
+        # Patch Path.exists to return False for the sentinel file
+        original_exists = Path.exists
+        def mock_exists(self):
+            if str(self) == str(WARMUP_SENTINEL_FILE):
+                return False
+            return original_exists(self)
         
-        assert response.status_code == 503
+        with patch.object(Path, 'exists', mock_exists):
+            client = TestClient(app)
+            response = client.get("/health")
+            
+            assert response.status_code == 503
     
     def test_health_returns_200_when_warmup_complete(self):
         """Test health check returns 200 when warmup sentinel exists."""
-        # Create sentinel file
-        WARMUP_SENTINEL_FILE.parent.mkdir(parents=True, exist_ok=True)
-        WARMUP_SENTINEL_FILE.touch()
+        # Patch Path.exists to return True for the sentinel file
+        original_exists = Path.exists
+        def mock_exists(self):
+            if str(self) == str(WARMUP_SENTINEL_FILE):
+                return True
+            return original_exists(self)
         
-        try:
+        with patch.object(Path, 'exists', mock_exists):
             client = TestClient(app)
             response = client.get("/health")
             
@@ -120,10 +128,6 @@ class TestHealthCheckCoordination:
             assert data["status"] == "healthy"
             assert data["warmup_complete"] is True
             assert data["ready_for_requests"] is True
-        finally:
-            # Cleanup
-            if WARMUP_SENTINEL_FILE.exists():
-                WARMUP_SENTINEL_FILE.unlink()
 
 
 class TestQueueManagerIntegration:

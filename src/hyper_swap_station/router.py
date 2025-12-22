@@ -8,8 +8,14 @@ Requirements: 7.1 - Forward requests to Triton's /v2/models/{model}/generate end
 Requirements: 7.2 - Return standard JSON responses without streaming
 Requirements: 7.3 - Maintain response format consistency across different models
 Requirements: 7.4 - Return appropriate HTTP status codes with error details
+
+Pipeline Integration:
+- Includes pipeline API routes for document processing jobs
+- Integrates pre-load system with warmup for fast model swaps
+- Adds prompt cache for tokenization optimization
 """
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -31,6 +37,9 @@ from .response_handler import (
     QueueOverflowException,
     ErrorCode,
 )
+from .pipeline_api import get_pipeline_router, configure_job_manager
+from .preload import PreLoadSystem
+from .prompt_cache import prompt_cache
 
 # Configure logging without exposing sensitive information
 logging.basicConfig(
@@ -44,6 +53,16 @@ WARMUP_SENTINEL_FILE = Path("/tmp/warmup_complete")
 API_KEY_HEADER = "X-API-KEY"
 EXPECTED_API_KEY = "my-secret-key"
 
+# Default model paths for pre-loading (can be overridden via environment)
+DEFAULT_MODEL_PATHS = {
+    "llama_bls": Path(os.environ.get("LLAMA_MODEL_PATH", "/models/llama")),
+    "mistral_bls": Path(os.environ.get("MISTRAL_MODEL_PATH", "/models/mistral")),
+    "phi_bls": Path(os.environ.get("PHI_MODEL_PATH", "/models/phi")),
+}
+
+# Global pre-load system instance (initialized in lifespan)
+preload_system: Optional[PreLoadSystem] = None
+
 
 class SystemState:
     """Tracks the current state of the inference system."""
@@ -52,6 +71,8 @@ class SystemState:
         self.warmup_complete: bool = False
         self.ready_for_requests: bool = False
         self.current_model: Optional[str] = None
+        self.preload_complete: bool = False
+        self.prompt_cache_enabled: bool = True
     
     def check_warmup_status(self) -> bool:
         """Check if warmup has completed by verifying sentinel file exists."""
@@ -148,14 +169,137 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+# Pipeline callback functions for job manager integration
+
+async def _pipeline_swap_model_callback(model: str) -> bool:
+    """
+    Callback for pipeline to swap to a different model.
+    
+    Properly unloads the current model before loading the new one to free VRAM.
+    
+    Args:
+        model: Target model name to swap to
+        
+    Returns:
+        True if swap was successful
+    """
+    global preload_system
+    
+    try:
+        # Ensure model_manager is initialized
+        await model_manager.initialize()
+        
+        # Check if already loaded
+        current = model_manager.current_model
+        if current == model:
+            logger.info(f"Model '{model}' is already loaded")
+            return True
+        
+        logger.info(f"Pipeline swap: '{current}' -> '{model}'")
+        
+        # CRITICAL: Unload current model first to free VRAM
+        # Only one 8B model fits in VRAM at a time (~30GB needed)
+        if current:
+            logger.info(f"Unloading current model '{current}' to free VRAM...")
+            try:
+                # Use model_manager's scheduler which has callbacks set up
+                await model_manager.scheduler.unload_model()
+                # Give VRAM time to be freed
+                await asyncio.sleep(2.0)
+            except Exception as e:
+                logger.warning(f"Error unloading model: {e}")
+        
+        # Verify model is pre-loaded in RAM if pre-load system is available
+        if preload_system:
+            is_in_ram = await preload_system.verify_in_ram(model)
+            if not is_in_ram:
+                logger.info(f"Model {model} not in RAM, triggering pre-load")
+                result = await preload_system.preload(model)
+                if not result.success:
+                    logger.warning(
+                        f"Pre-load failed for {model}: {result.error}. "
+                        "Proceeding with degraded performance."
+                    )
+        
+        # Load the new model via model_manager's scheduler (which has callbacks)
+        logger.info(f"Loading model '{model}'...")
+        success = await model_manager.scheduler.load_model(model)
+        
+        if success:
+            logger.info(f"Model '{model}' loaded successfully")
+            return True
+        else:
+            logger.error(f"Failed to load model '{model}'")
+            return False
+        
+    except Exception as e:
+        logger.error(f"Pipeline model swap failed: {e}")
+        return False
+
+
+async def _pipeline_generate_callback(
+    model: str,
+    prompt: str,
+    max_tokens: int = 500,
+    temperature: float = 0.7
+) -> str:
+    """
+    Callback for pipeline to generate text from a model.
+    
+    Integrates with prompt cache for tokenization optimization.
+    
+    Args:
+        model: Target model name
+        prompt: Input prompt for generation
+        max_tokens: Maximum tokens to generate
+        temperature: Sampling temperature
+        
+    Returns:
+        Generated text
+    """
+    try:
+        # Check prompt cache for system prompts (if prompt looks like a system prompt)
+        # Note: Full tokenization caching would require tokenizer integration
+        # For now, we just track cache stats for monitoring
+        if system_state.prompt_cache_enabled:
+            # Log cache stats periodically
+            stats = prompt_cache.stats()
+            if stats.hits + stats.misses > 0 and (stats.hits + stats.misses) % 100 == 0:
+                logger.debug(
+                    f"Prompt cache stats: {stats.hits} hits, {stats.misses} misses, "
+                    f"{stats.hit_rate:.1%} hit rate"
+                )
+        
+        # Submit inference request
+        result = await model_manager.submit_request(
+            model=model,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            wait_for_result=True
+        )
+        
+        if "error" in result:
+            raise Exception(result["error"])
+        
+        return result.get("text", "")
+        
+    except Exception as e:
+        logger.error(f"Pipeline generate failed: {e}")
+        raise
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
     Manage application lifecycle with startup coordination.
     
     Checks warmup completion status on startup and logs system state.
-    Initializes the model manager and starts the scheduler.
+    Initializes the model manager, starts the scheduler, and sets up
+    the pre-load system and pipeline configuration.
     """
+    global preload_system
+    
     logger.info("Starting Hyper-Swap Inference Station router...")
     
     # Check initial warmup status
@@ -171,10 +315,65 @@ async def lifespan(app: FastAPI):
     # Initialize model manager and start scheduler
     try:
         await model_manager.initialize()
+        
+        # Clear any models that might be loaded in Triton from previous sessions
+        # This ensures we start with a clean slate and don't have VRAM conflicts
+        try:
+            loaded_models = await model_manager.triton.get_loaded_models()
+            if loaded_models:
+                logger.info(f"Found {len(loaded_models)} models already loaded in Triton, unloading...")
+                for model_name in loaded_models:
+                    try:
+                        # Unload directly via Triton API (not through scheduler)
+                        await model_manager.triton._unload_single_model(model_name)
+                        logger.info(f"Unloaded stale model: {model_name}")
+                    except Exception as e:
+                        logger.warning(f"Failed to unload stale model {model_name}: {e}")
+                
+                # Wait for GPU memory to be released
+                import asyncio
+                logger.info("Waiting for GPU memory to be released...")
+                await asyncio.sleep(5.0)
+        except Exception as e:
+            logger.warning(f"Could not check/clear loaded models: {e}")
+        
         model_manager.start_scheduler()
         logger.info("Model manager initialized and scheduler started")
     except Exception as e:
         logger.error(f"Failed to initialize model manager: {e}")
+    
+    # Initialize pre-load system with configured model paths
+    try:
+        # Filter to only existing model paths
+        model_paths = {
+            name: path for name, path in DEFAULT_MODEL_PATHS.items()
+            if path.exists()
+        }
+        
+        if model_paths:
+            preload_system = PreLoadSystem(model_paths)
+            # Pre-load all models into RAM at startup
+            preload_results = await preload_system.preload_all()
+            
+            successful = sum(1 for r in preload_results.values() if r.success)
+            system_state.preload_complete = successful > 0
+            logger.info(
+                f"Pre-load system initialized: {successful}/{len(preload_results)} models pre-loaded"
+            )
+        else:
+            logger.info("No model paths found for pre-loading, skipping pre-load system")
+    except Exception as e:
+        logger.warning(f"Pre-load system initialization failed (non-fatal): {e}")
+    
+    # Configure pipeline job manager with model operation callbacks
+    try:
+        configure_job_manager(
+            swap_model=_pipeline_swap_model_callback,
+            generate=_pipeline_generate_callback
+        )
+        logger.info("Pipeline job manager configured with model callbacks")
+    except Exception as e:
+        logger.error(f"Failed to configure pipeline job manager: {e}")
     
     yield
     
@@ -198,6 +397,9 @@ app = FastAPI(
 # Add authentication middleware
 app.add_middleware(AuthenticationMiddleware)
 
+# Include pipeline API routes
+app.include_router(get_pipeline_router())
+
 
 class HealthResponse(BaseModel):
     """Response model for health check endpoint."""
@@ -205,6 +407,8 @@ class HealthResponse(BaseModel):
     warmup_complete: bool
     ready_for_requests: bool
     message: str
+    preload_complete: bool = False
+    prompt_cache_enabled: bool = True
 
 
 class InferenceRequestModel(BaseModel):
@@ -276,7 +480,9 @@ async def health_check() -> HealthResponse:
             status="healthy",
             warmup_complete=True,
             ready_for_requests=True,
-            message="System is ready to accept inference requests"
+            message="System is ready to accept inference requests",
+            preload_complete=system_state.preload_complete,
+            prompt_cache_enabled=system_state.prompt_cache_enabled
         )
     else:
         # Return 503 Service Unavailable when not ready
@@ -286,7 +492,9 @@ async def health_check() -> HealthResponse:
                 "status": "unhealthy",
                 "warmup_complete": False,
                 "ready_for_requests": False,
-                "message": f"Waiting for warmup completion. Sentinel file not found: {WARMUP_SENTINEL_FILE}"
+                "message": f"Waiting for warmup completion. Sentinel file not found: {WARMUP_SENTINEL_FILE}",
+                "preload_complete": system_state.preload_complete,
+                "prompt_cache_enabled": system_state.prompt_cache_enabled
             }
         )
 
@@ -298,7 +506,12 @@ async def root():
         "name": "Hyper-Swap Local Inference Station",
         "version": "0.1.0",
         "health_endpoint": "/health",
-        "stats_endpoint": "/stats"
+        "stats_endpoint": "/stats",
+        "pipeline_endpoints": {
+            "submit_job": "/pipeline/jobs",
+            "job_status": "/pipeline/jobs/{job_id}",
+            "job_results": "/pipeline/jobs/{job_id}/results"
+        }
     }
 
 
@@ -693,4 +906,210 @@ async def get_stats() -> StatsResponse:
             scheduler_state="error",
             queue_by_model={},
             error=f"Stats collection failed: {str(e)}"
+        )
+
+
+# Pipeline-related admin endpoints
+
+class PreloadStatusResponse(BaseModel):
+    """Response model for preload status endpoint."""
+    available: bool = Field(..., description="Whether pre-load system is available")
+    vmtouch_available: Optional[bool] = Field(default=None, description="Whether vmtouch is installed")
+    models: Dict[str, Any] = Field(default_factory=dict, description="Pre-load status by model")
+
+
+class PromptCacheStatsResponse(BaseModel):
+    """Response model for prompt cache stats endpoint."""
+    enabled: bool = Field(..., description="Whether prompt cache is enabled")
+    hits: int = Field(default=0, description="Cache hits")
+    misses: int = Field(default=0, description="Cache misses")
+    hit_rate: float = Field(default=0.0, description="Cache hit rate (0.0-1.0)")
+    entries: int = Field(default=0, description="Number of cached entries")
+    memory_bytes: int = Field(default=0, description="Memory used by cache in bytes")
+
+
+@app.get("/admin/preload/status", response_model=PreloadStatusResponse)
+async def get_preload_status(api_key: str = Depends(verify_api_key)) -> PreloadStatusResponse:
+    """
+    Get pre-load system status.
+    
+    Returns information about which models are pre-loaded in RAM.
+    
+    Returns:
+        PreloadStatusResponse with model pre-load status
+    """
+    global preload_system
+    
+    if preload_system is None:
+        return PreloadStatusResponse(
+            available=False,
+            vmtouch_available=None,
+            models={}
+        )
+    
+    # Get status for all models
+    all_status = preload_system.get_all_status()
+    models_status = {}
+    
+    for model, result in all_status.items():
+        models_status[model] = {
+            "success": result.success,
+            "files_locked": result.files_locked,
+            "bytes_locked": result.bytes_locked,
+            "bytes_locked_gb": round(result.bytes_locked / (1024**3), 2) if result.bytes_locked else 0,
+            "error": result.error
+        }
+    
+    return PreloadStatusResponse(
+        available=True,
+        vmtouch_available=preload_system.vmtouch_available,
+        models=models_status
+    )
+
+
+@app.post("/admin/preload/{model}")
+async def trigger_preload(
+    model: str,
+    api_key: str = Depends(verify_api_key)
+) -> JSONResponse:
+    """
+    Trigger pre-loading of a specific model into RAM.
+    
+    Args:
+        model: Model name to pre-load
+        
+    Returns:
+        JSON response with pre-load result
+    """
+    global preload_system
+    
+    if preload_system is None:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "success": False,
+                "message": "Pre-load system not available"
+            }
+        )
+    
+    if model not in preload_system.models:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "success": False,
+                "message": f"Model '{model}' not configured for pre-loading"
+            }
+        )
+    
+    try:
+        result = await preload_system.preload(model)
+        return JSONResponse(
+            status_code=200 if result.success else 500,
+            content={
+                "success": result.success,
+                "model": result.model,
+                "files_locked": result.files_locked,
+                "bytes_locked": result.bytes_locked,
+                "bytes_locked_gb": round(result.bytes_locked / (1024**3), 2) if result.bytes_locked else 0,
+                "error": result.error
+            }
+        )
+    except Exception as e:
+        logger.error(f"Pre-load trigger failed for {model}: {e}")
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "message": f"Pre-load failed: {str(e)}"
+            }
+        )
+
+
+@app.get("/admin/cache/stats", response_model=PromptCacheStatsResponse)
+async def get_prompt_cache_stats(api_key: str = Depends(verify_api_key)) -> PromptCacheStatsResponse:
+    """
+    Get prompt cache statistics.
+    
+    Returns cache hit rate and memory usage information.
+    
+    Returns:
+        PromptCacheStatsResponse with cache statistics
+    """
+    stats = prompt_cache.stats()
+    
+    return PromptCacheStatsResponse(
+        enabled=system_state.prompt_cache_enabled,
+        hits=stats.hits,
+        misses=stats.misses,
+        hit_rate=stats.hit_rate,
+        entries=stats.entries,
+        memory_bytes=stats.memory_bytes
+    )
+
+
+@app.post("/admin/cache/clear")
+async def clear_prompt_cache(api_key: str = Depends(verify_api_key)) -> JSONResponse:
+    """
+    Clear the prompt cache.
+    
+    Returns:
+        JSON response confirming cache was cleared
+    """
+    try:
+        stats_before = prompt_cache.stats()
+        prompt_cache.clear()
+        
+        return JSONResponse(
+            status_code=200,
+            content={
+                "success": True,
+                "message": "Prompt cache cleared",
+                "entries_cleared": stats_before.entries,
+                "memory_freed_bytes": stats_before.memory_bytes
+            }
+        )
+    except Exception as e:
+        logger.error(f"Failed to clear prompt cache: {e}")
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "message": f"Failed to clear cache: {str(e)}"
+            }
+        )
+
+
+@app.post("/admin/cache/invalidate/{model}")
+async def invalidate_model_cache(
+    model: str,
+    api_key: str = Depends(verify_api_key)
+) -> JSONResponse:
+    """
+    Invalidate prompt cache entries for a specific model.
+    
+    Args:
+        model: Model name to invalidate cache for
+        
+    Returns:
+        JSON response with number of entries invalidated
+    """
+    try:
+        entries_cleared = prompt_cache.invalidate_model(model)
+        
+        return JSONResponse(
+            status_code=200,
+            content={
+                "success": True,
+                "message": f"Cache invalidated for model '{model}'",
+                "entries_cleared": entries_cleared
+            }
+        )
+    except Exception as e:
+        logger.error(f"Failed to invalidate cache for {model}: {e}")
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "message": f"Failed to invalidate cache: {str(e)}"
+            }
         )

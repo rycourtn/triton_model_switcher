@@ -64,6 +64,22 @@ from .error_handler import (
     RecoveryResult,
     error_handler,
 )
+from .chunker import (
+    Chunker,
+    Chunk,
+)
+from .prompt_cache import (
+    SystemPromptCache,
+    CacheStats,
+    CacheEntry,
+    prompt_cache,
+)
+from .priority_vote import (
+    PriorityVoteSystem,
+    RankedItem,
+    RankedList,
+    create_priority_vote_system,
+)
 
 __all__ = [
     "AsyncQueueManager",
@@ -107,4 +123,14 @@ __all__ = [
     "RecoveryAction",
     "RecoveryResult",
     "error_handler",
+    "Chunker",
+    "Chunk",
+    "SystemPromptCache",
+    "CacheStats",
+    "CacheEntry",
+    "prompt_cache",
+    "PriorityVoteSystem",
+    "RankedItem",
+    "RankedList",
+    "create_priority_vote_system",
 ]

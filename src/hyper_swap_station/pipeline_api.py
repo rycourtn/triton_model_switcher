@@ -529,7 +529,11 @@ class PipelineJobManager:
     
     async def _execute_job(self, job_id: str) -> None:
         """
-        Execute a pipeline job through all phases.
+        Execute a pipeline job through all phases serially.
+        
+        Enforces blocking synchronization: each phase must complete successfully
+        before the next phase begins. Does not use asyncio.create_task() for
+        individual phases to prevent race conditions.
         
         Args:
             job_id: Job identifier
@@ -540,9 +544,41 @@ class PipelineJobManager:
                 return
         
         try:
+            # Phase 1: Chunking (serial, blocking)
             await self._run_chunking_phase(job)
+            
+            # Phase 2: Extraction (serial, blocking)
+            # Must complete and return non-empty results before proceeding
             await self._run_extraction_phase(job)
+            
+            # Validate extraction produced results before proceeding
+            if not job.master_list or not job.master_list.items:
+                raise ValueError(
+                    "Extraction phase completed but produced no items. "
+                    "Cannot proceed to deduplication."
+                )
+            
+            logger.info(
+                f"Job {job_id}: Extraction validated with {len(job.master_list.items)} items, "
+                "proceeding to deduplication"
+            )
+            
+            # Phase 3: Deduplication (serial, blocking)
             await self._run_deduplication_phase(job)
+            
+            # Validate deduplication produced results before proceeding
+            if not job.deduplicated_list or not job.deduplicated_list.items:
+                raise ValueError(
+                    "Deduplication phase completed but produced no items. "
+                    "Cannot proceed to ranking."
+                )
+            
+            logger.info(
+                f"Job {job_id}: Deduplication validated with {len(job.deduplicated_list.items)} items, "
+                "proceeding to ranking"
+            )
+            
+            # Phase 4: Ranking (serial, blocking)
             await self._run_ranking_phase(job)
             
             job.set_phase(JobPhase.COMPLETE, 1.0)

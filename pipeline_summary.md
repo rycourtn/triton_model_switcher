@@ -185,3 +185,21 @@ This means `ensemble_extractor.extract()` returned an empty MasterList, which ha
 3. The response parsing finds no valid JSON arrays
 
 The logs show the swap callback is being called but the model loading may not be completing successfully before generate is called.
+
+
+
+I am encountering a race condition in my local inference pipeline where the extraction phase completes with an empty list, causing the deduplication phase to fail ("No master list available"). This is happening because the code is proceeding to the next step before the previous step (model loading or generation) is actually finished.
+
+Please refactor the code to enforce blocking synchronization for the GPU operations. Specifically, make these three changes:
+
+1. Implement "Poll-to-Ready" in the Triton Client In triton_client.py (and specifically the load_model function), remove any arbitrary time.sleep() calls. Replace them with a while loop that explicitly polls the Triton health endpoint (/v2/models/{model_name}/ready). The function should block and not return True until Triton responds with a 200 OK status confirming the model is ready.
+
+2. Increase Generation Timeouts In triton_client.py, update the generate function's HTTP request to have a much longer read timeout (set it to at least 120 seconds). I am running on a single local GPU, so inference takes longer than standard web timeouts allow.
+
+3. Enforce Serial Execution in the Pipeline Job In pipeline_api.py (inside the _execute_job function), ensure that the pipeline phases are executed serially.
+
+Do not use asyncio.create_task() for the individual phases (extraction, deduplication, ranking).
+
+Instead, use await ensemble_extractor.extract(...) directly.
+
+Ensure the code does not proceed to deduplicate until extract has returned a non-empty list.

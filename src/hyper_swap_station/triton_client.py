@@ -359,9 +359,57 @@ class TritonClient:
         logger.warning(f"TRT model '{trt_model_name}' readiness check timed out, proceeding anyway")
         return True  # Proceed anyway, let actual inference fail if there's a real problem
 
+    async def _poll_model_ready(self, model_name: str, timeout_seconds: float = 120.0) -> bool:
+        """
+        Poll the Triton /v2/models/{model_name}/ready endpoint until the model is ready.
+        
+        Blocks until Triton responds with 200 OK confirming the model is ready,
+        or until the timeout is reached.
+        
+        Args:
+            model_name: Name of the model to poll
+            timeout_seconds: Maximum time to wait for model readiness
+            
+        Returns:
+            True if model is ready
+            
+        Raises:
+            ModelLoadError: If model does not become ready within timeout
+        """
+        start_time = time.time()
+        poll_interval = 1.0  # Poll every second
+        
+        logger.info(f"Polling for model '{model_name}' readiness (timeout: {timeout_seconds}s)")
+        
+        while (time.time() - start_time) < timeout_seconds:
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    response = await client.get(
+                        f"{self.base_url}/v2/models/{model_name}/ready"
+                    )
+                    
+                    if response.status_code == 200:
+                        elapsed = time.time() - start_time
+                        logger.info(f"Model '{model_name}' is ready (confirmed via /ready endpoint after {elapsed:.1f}s)")
+                        return True
+                    else:
+                        logger.debug(f"Model '{model_name}' not ready yet (status: {response.status_code})")
+                        
+            except httpx.RequestError as e:
+                logger.debug(f"Poll request failed for '{model_name}': {e}")
+            
+            await asyncio.sleep(poll_interval)
+        
+        raise ModelLoadError(
+            f"Model '{model_name}' did not become ready within {timeout_seconds}s timeout"
+        )
+
     async def _load_single_model(self, model_name: str, warmup: bool = False) -> bool:
         """
         Load a single model into Triton server (internal helper).
+        
+        Uses poll-to-ready pattern: blocks until Triton's /v2/models/{model_name}/ready
+        endpoint returns 200 OK, confirming the model is fully loaded and ready.
         
         Args:
             model_name: Name of the model to load
@@ -375,20 +423,16 @@ class TritonClient:
         try:
             await self._triton_client.load_model(model_name)
             
-            # Wait for model to be ready with retries
-            for attempt in range(self._config.max_retries * 10):  # More attempts for loading
-                status = await self.get_model_status(model_name)
-                if status.ready:
-                    logger.info(f"Model '{model_name}' loaded and ready")
-                    
-                    # For TRT models, do warmup to ensure CUDA context is initialized
-                    if warmup and model_name.endswith("_trt"):
-                        await self._warmup_trt_model(model_name)
-                    
-                    return True
-                await asyncio.sleep(self._config.retry_delay_seconds)
+            # Poll-to-ready: block until /v2/models/{model_name}/ready returns 200 OK
+            await self._poll_model_ready(model_name, timeout_seconds=120.0)
             
-            raise ModelLoadError(f"Model '{model_name}' did not become ready after loading")
+            logger.info(f"Model '{model_name}' loaded and ready")
+            
+            # For TRT models, do warmup to ensure CUDA context is initialized
+            if warmup and model_name.endswith("_trt"):
+                await self._warmup_trt_model(model_name)
+            
+            return True
             
         except InferenceServerException as e:
             error_msg = f"Failed to load model '{model_name}': {e}"
@@ -685,7 +729,17 @@ class TritonClient:
         logger.debug(f"Sending inference request to {endpoint} for model '{model}'")
         
         try:
-            response = await self._http_client.post(endpoint, json=payload)
+            # Use extended timeout for local GPU inference (120s read timeout)
+            response = await self._http_client.post(
+                endpoint,
+                json=payload,
+                timeout=httpx.Timeout(
+                    connect=30.0,
+                    read=120.0,
+                    write=30.0,
+                    pool=30.0
+                )
+            )
             response.raise_for_status()
             
             response_data = response.json()

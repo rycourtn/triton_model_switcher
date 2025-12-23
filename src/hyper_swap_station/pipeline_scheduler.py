@@ -52,7 +52,7 @@ class PipelineRequest:
 class PipelineSchedulerConfig:
     """Configuration for the pipeline scheduler."""
     batch_size: int = 8
-    idle_timeout_seconds: float = 300.0
+    idle_timeout_seconds: float = 1_000_000_000.0
     poll_interval_seconds: float = 0.1
 
 

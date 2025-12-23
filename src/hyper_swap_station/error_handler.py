@@ -67,7 +67,7 @@ class ErrorHandler:
         max_queue_size: int = 100,
         max_retries: int = 3,
         retry_delay_seconds: float = 1.0,
-        memory_recovery_timeout: float = 30.0
+        memory_recovery_timeout: float = 1_000_000_000.0
     ):
         self._max_queue_size = max_queue_size
         self._max_retries = max_retries

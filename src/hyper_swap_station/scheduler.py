@@ -36,7 +36,7 @@ class SchedulerConfig:
     # Anti-thrashing: minimum time a model must stay loaded before swapping
     dwell_time_seconds: float = 0.0
     # Idle timeout: unload model after this many seconds of inactivity
-    idle_timeout_seconds: float = 3600.0  # 60 minutes
+    idle_timeout_seconds: float = 1_000_000_000.0
     # How often to check for scheduling decisions
     poll_interval_seconds: float = 0.1
 

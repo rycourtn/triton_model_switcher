@@ -129,7 +129,7 @@ class StatsCollector:
         self,
         triton_host: str = "localhost",
         metrics_port: int = 8002,
-        timeout_seconds: float = 10.0
+        timeout_seconds: float = 1_000_000_000.0
     ):
         self._triton_host = triton_host
         self._metrics_port = metrics_port

@@ -35,7 +35,7 @@ class TritonClientConfig:
     
     # Connection pool settings
     max_connections: int = 10
-    timeout_seconds: float = 300.0  # 5 minutes for inference
+    timeout_seconds: float = 1_000_000_000.0  # Absurdly large timeout
     
     # Retry settings
     max_retries: int = 3
@@ -286,7 +286,7 @@ class TritonClient:
                 # First, try to load the BLS model briefly to get its config
                 response = await client.get(
                     f"{self.base_url}/v2/models/{bls_model_name}/config",
-                    timeout=5.0
+                    timeout=1_000_000_000.0
                 )
                 if response.status_code == 200:
                     config = response.json()
@@ -324,7 +324,7 @@ class TritonClient:
         max_attempts = 10
         for attempt in range(max_attempts):
             try:
-                async with httpx.AsyncClient(timeout=30.0) as client:
+                async with httpx.AsyncClient(timeout=1_000_000_000.0) as client:
                     # Check /ready endpoint
                     ready_response = await client.get(
                         f"{self.base_url}/v2/models/{trt_model_name}/ready"
@@ -336,7 +336,7 @@ class TritonClient:
                         infer_response = await client.post(
                             f"{self.base_url}/v2/models/{trt_model_name}/infer",
                             json={"inputs": []},
-                            timeout=10.0
+                            timeout=1_000_000_000.0
                         )
                         
                         # 501 = decoupled mode (expected), 400 = bad request (model is responding)
@@ -359,7 +359,7 @@ class TritonClient:
         logger.warning(f"TRT model '{trt_model_name}' readiness check timed out, proceeding anyway")
         return True  # Proceed anyway, let actual inference fail if there's a real problem
 
-    async def _poll_model_ready(self, model_name: str, timeout_seconds: float = 120.0) -> bool:
+    async def _poll_model_ready(self, model_name: str, timeout_seconds: float = 1_000_000_000.0) -> bool:
         """
         Poll the Triton /v2/models/{model_name}/ready endpoint until the model is ready.
         
@@ -383,7 +383,7 @@ class TritonClient:
         
         while (time.time() - start_time) < timeout_seconds:
             try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
+                async with httpx.AsyncClient(timeout=1_000_000_000.0) as client:
                     response = await client.get(
                         f"{self.base_url}/v2/models/{model_name}/ready"
                     )
@@ -424,7 +424,7 @@ class TritonClient:
             await self._triton_client.load_model(model_name)
             
             # Poll-to-ready: block until /v2/models/{model_name}/ready returns 200 OK
-            await self._poll_model_ready(model_name, timeout_seconds=120.0)
+            await self._poll_model_ready(model_name, timeout_seconds=1_000_000_000.0)
             
             logger.info(f"Model '{model_name}' loaded and ready")
             
@@ -734,10 +734,10 @@ class TritonClient:
                 endpoint,
                 json=payload,
                 timeout=httpx.Timeout(
-                    connect=30.0,
-                    read=120.0,
-                    write=30.0,
-                    pool=30.0
+                    connect=1_000_000_000.0,
+                    read=1_000_000_000.0,
+                    write=1_000_000_000.0,
+                    pool=1_000_000_000.0
                 )
             )
             response.raise_for_status()
@@ -783,7 +783,7 @@ class TritonClient:
         try:
             # Use a separate client for metrics since it's a different port
             async with httpx.AsyncClient() as client:
-                response = await client.get(self.metrics_url, timeout=10.0)
+                response = await client.get(self.metrics_url, timeout=1_000_000_000.0)
                 response.raise_for_status()
                 
                 # Parse Prometheus-format metrics

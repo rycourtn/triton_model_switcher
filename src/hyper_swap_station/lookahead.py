@@ -255,7 +255,7 @@ class LookAheadLoader:
                 logger.info(f"Aborting pre-load for {self._current_target}")
                 await self._abort_current_preload()
     
-    async def wait_ready(self, model: str, timeout: float = 5.0) -> bool:
+    async def wait_ready(self, model: str, timeout: float = 1_000_000_000.0) -> bool:
         """
         Wait for model to be ready in RAM.
         

@@ -1,13 +1,14 @@
 """
 Priority Vote System Module
 
-Ranks items by relevance to the Bridge context using LLM-based voting.
-Takes a deduplicated list and returns a ranked list with relevance scores.
+Multi-model voting system for relevance filtering.
+Each model votes on whether items are relevant to the Bridge context.
+Items meeting the vote threshold are included in the final list.
 
-Requirements: 4.1 - Present deduplicated list to configured ranking model
-Requirements: 4.2 - Prompt for top N items relevant to the Bridge
-Requirements: 4.3 - Return ordered list with relevance scores
-Requirements: 4.4 - Adjust output count based on user-specified N value
+Requirements: 4.1 - Present deduplicated list to configured ranking models
+Requirements: 4.2 - Prompt each model to vote on item relevance
+Requirements: 4.3 - Return list of items meeting vote threshold
+Requirements: 4.4 - Configurable vote threshold (default 3)
 Requirements: 4.5 - Return deduplicated list with error indicator on failure
 """
 
@@ -26,15 +27,17 @@ logger = logging.getLogger(__name__)
 @dataclass
 class RankedItem:
     """
-    A single item with ranking information.
+    A single item with voting information.
     
     Attributes:
         content: The item text content
-        rank: Position in the ranked list (1-based)
-        relevance_score: Score indicating relevance to Bridge (0.0-1.0)
+        rank: Position in the ranked list (1-based, by vote count)
+        relevance_score: Normalized vote score (votes / total_models)
         original_index: Index in the deduplicated list
         source_model: Model that originally extracted this item
         source_chunk: Chunk index this item was extracted from
+        vote_count: Number of models that voted for this item
+        voted_by: List of model names that voted for this item
     """
     content: str
     rank: int
@@ -42,27 +45,30 @@ class RankedItem:
     original_index: int
     source_model: str
     source_chunk: int
+    vote_count: int = 0
+    voted_by: list[str] = field(default_factory=list)
 
 
 @dataclass
 class RankedList:
     """
-    Result of the priority ranking process.
-    
-    Requirements: 4.3 - Return ordered list with relevance scores
+    Result of the priority voting process.
     
     Attributes:
-        items: List of ranked items in order
-        bridge: The Bridge context used for ranking
-        requested_top_n: The N value requested
-        ranking_model: Model used for ranking
-        ranking_time_s: Time taken for ranking
-        error: Error message if ranking failed
+        items: List of items that met vote threshold, sorted by votes
+        bridge: The Bridge context used for voting
+        requested_top_n: The N value requested (may be ignored if fewer items meet threshold)
+        ranking_models: Models used for voting
+        vote_threshold: Minimum votes required
+        ranking_time_s: Time taken for voting
+        error: Error message if voting failed
     """
     items: list[RankedItem]
     bridge: str
     requested_top_n: int = 20
-    ranking_model: str = ""
+    ranking_model: str = ""  # Kept for backward compatibility
+    ranking_models: list[str] = field(default_factory=list)
+    vote_threshold: int = 3
     ranking_time_s: float = 0.0
     error: Optional[str] = None
     
@@ -71,7 +77,7 @@ class RankedList:
     
     @property
     def has_error(self) -> bool:
-        """Check if ranking encountered an error."""
+        """Check if voting encountered an error."""
         return self.error is not None
     
     def get_top(self, n: int) -> list[RankedItem]:
@@ -81,69 +87,70 @@ class RankedList:
 
 class PriorityVoteSystem:
     """
-    Rank items by relevance to Bridge context using LLM voting.
+    Multi-model voting system for relevance filtering.
     
     Key behaviors:
-    - Presents deduplicated list to ranking model with Bridge context
-    - Prompts model to identify top N most relevant items
-    - Returns ordered list with relevance scores
-    - Handles configurable top_n parameter
-    - Falls back to original list on failure
+    - Presents deduplicated list to multiple models
+    - Each model votes YES/NO on each item's relevance to Bridge
+    - Items with votes >= threshold are included
+    - Results sorted by vote count (most votes = rank 1)
     
-    Requirements: 4.1 - Present deduplicated list to configured ranking model
-    Requirements: 4.2 - Prompt for top N items relevant to the Bridge
-    Requirements: 4.3 - Return ordered list with relevance scores
-    Requirements: 4.4 - Adjust output count based on user-specified N value
+    Requirements: 4.1 - Present deduplicated list to configured ranking models
+    Requirements: 4.2 - Prompt each model to vote on item relevance
+    Requirements: 4.3 - Return list of items meeting vote threshold
+    Requirements: 4.4 - Configurable vote threshold (default 3)
     Requirements: 4.5 - Return deduplicated list with error indicator on failure
     """
     
-    # Default prompt template for priority ranking
-    DEFAULT_PROMPT_TEMPLATE = """You are an expert at evaluating information relevance.
+    # Prompt template for voting - asks model to select relevant items
+    DEFAULT_PROMPT_TEMPLATE = """You are evaluating information relevance.
 
 Context: {bridge}
 
-Below is a numbered list of extracted points. Your task is to identify the {top_n} most relevant items to the context above and rank them by importance.
+Below is a numbered list of extracted points. Select ALL items that are relevant to the context above.
 
-For each item you select, output in this exact format:
-RANK [position]: [original_index] - [relevance_score]
+Output ONLY the indices of relevant items as a JSON array of numbers.
+Example: [0, 3, 5, 7]
 
-Where:
-- position is the rank (1 being most relevant)
-- original_index is the number in brackets from the list below
-- relevance_score is a decimal from 0.0 to 1.0 indicating relevance
+If no items are relevant, output: []
 
-Example output:
-RANK 1: 5 - 0.95
-RANK 2: 12 - 0.88
-RANK 3: 3 - 0.82
-
-Items to rank:
+Items to evaluate:
 {items_list}
 
-Top {top_n} most relevant items:"""
+Relevant item indices (JSON array):"""
 
     def __init__(
         self,
-        ranking_model: str,
-        default_top_n: int = 20
+        ranking_model: str = "",
+        ranking_models: Optional[list[str]] = None,
+        default_top_n: int = 20,
+        vote_threshold: int = 3
     ):
         """
         Initialize the priority vote system.
         
         Args:
-            ranking_model: Name of the model to use for ranking
-            default_top_n: Default number of top items to return
+            ranking_model: Single model name (backward compatibility)
+            ranking_models: List of model names for voting
+            default_top_n: Default max items to return
+            vote_threshold: Minimum votes required for inclusion
         
         Raises:
-            ValueError: If ranking_model is empty or top_n < 1
+            ValueError: If no models specified or threshold < 1
         """
-        if not ranking_model or not ranking_model.strip():
-            raise ValueError("Ranking model must be specified")
-        if default_top_n < 1:
-            raise ValueError("default_top_n must be at least 1")
+        # Support both single model and list of models
+        if ranking_models:
+            self._ranking_models = list(ranking_models)
+        elif ranking_model and ranking_model.strip():
+            self._ranking_models = [ranking_model.strip()]
+        else:
+            raise ValueError("At least one ranking model must be specified")
         
-        self._ranking_model = ranking_model.strip()
+        if vote_threshold < 1:
+            raise ValueError("vote_threshold must be at least 1")
+        
         self._default_top_n = default_top_n
+        self._vote_threshold = vote_threshold
         
         # Callbacks for model operations
         self._swap_model_callback: Optional[Callable[[str], Awaitable[bool]]] = None
@@ -153,13 +160,23 @@ Top {top_n} most relevant items:"""
     
     @property
     def ranking_model(self) -> str:
-        """Get the ranking model name."""
-        return self._ranking_model
+        """Get the first ranking model name (backward compatibility)."""
+        return self._ranking_models[0] if self._ranking_models else ""
+    
+    @property
+    def ranking_models(self) -> list[str]:
+        """Get all ranking model names."""
+        return self._ranking_models.copy()
     
     @property
     def default_top_n(self) -> int:
         """Get the default top N value."""
         return self._default_top_n
+    
+    @property
+    def vote_threshold(self) -> int:
+        """Get the vote threshold."""
+        return self._vote_threshold
     
     def set_callbacks(
         self,
@@ -179,117 +196,106 @@ Top {top_n} most relevant items:"""
             self._generate_callback = generate
 
     def _build_items_list(self, items: list[MasterListItem]) -> str:
-        """
-        Build a formatted list of items for the prompt.
-        
-        Args:
-            items: The items to format
-            
-        Returns:
-            Formatted string with numbered items
-        """
+        """Build a formatted list of items for the prompt."""
         lines = []
         for item in items:
             lines.append(f"[{item.index}] {item.content}")
         return "\n".join(lines)
     
-    def _build_ranking_prompt(
-        self,
-        items: list[MasterListItem],
-        bridge: str,
-        top_n: int
-    ) -> str:
-        """
-        Build the ranking prompt.
-        
-        Requirements: 4.2 - Prompt for top N items relevant to the Bridge
-        
-        Args:
-            items: The items to rank
-            bridge: The Bridge context
-            top_n: Number of top items to request
-            
-        Returns:
-            Formatted prompt string
-        """
+    def _build_voting_prompt(self, items: list[MasterListItem], bridge: str) -> str:
+        """Build the voting prompt."""
         items_list = self._build_items_list(items)
         return self._prompt_template.format(
             bridge=bridge,
-            top_n=top_n,
             items_list=items_list
         )
     
-    def _parse_ranking_response(
-        self,
-        response: str,
-        items: list[MasterListItem],
-        top_n: int
-    ) -> list[RankedItem]:
+    def _parse_vote_response(self, response: str, max_index: int) -> list[int]:
         """
-        Parse the model's response into ranked items.
+        Parse the model's response into a list of voted indices.
         
         Args:
             response: Raw response from the model
-            items: Original items for lookup
-            top_n: Maximum items to return
+            max_index: Maximum valid item index
             
         Returns:
-            List of RankedItem objects
+            List of indices the model voted for
         """
         if not response:
             return []
         
-        # Build index lookup
-        items_by_index: dict[int, MasterListItem] = {
-            item.index: item for item in items
-        }
+        voted_indices: list[int] = []
         
-        ranked_items: list[RankedItem] = []
-        seen_indices: set[int] = set()
+        # Try to find a JSON array in the response
+        import json
         
-        # Match RANK [position]: [index] - [score] pattern
-        # Flexible pattern to handle various formats
-        pattern = r'RANK\s*(\d+)\s*:\s*(\d+)\s*-\s*([\d.]+)'
-        matches = re.findall(pattern, response, re.IGNORECASE)
+        # Look for array pattern
+        bracket_start = response.find('[')
+        if bracket_start != -1:
+            depth = 0
+            for i, char in enumerate(response[bracket_start:], bracket_start):
+                if char == '[':
+                    depth += 1
+                elif char == ']':
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            json_str = response[bracket_start:i+1]
+                            parsed = json.loads(json_str)
+                            if isinstance(parsed, list):
+                                for item in parsed:
+                                    if isinstance(item, int) and 0 <= item <= max_index:
+                                        if item not in voted_indices:
+                                            voted_indices.append(item)
+                        except json.JSONDecodeError:
+                            pass
+                        break
         
-        for match in matches:
-            try:
-                rank = int(match[0])
-                original_index = int(match[1])
-                relevance_score = float(match[2])
-                
-                # Validate
-                if original_index not in items_by_index:
+        # Fallback: look for individual numbers
+        if not voted_indices:
+            numbers = re.findall(r'\b(\d+)\b', response)
+            for num_str in numbers:
+                try:
+                    num = int(num_str)
+                    if 0 <= num <= max_index and num not in voted_indices:
+                        voted_indices.append(num)
+                except ValueError:
                     continue
-                if original_index in seen_indices:
-                    continue
-                if relevance_score < 0.0:
-                    relevance_score = 0.0
-                if relevance_score > 1.0:
-                    relevance_score = 1.0
-                
-                item = items_by_index[original_index]
-                ranked_items.append(RankedItem(
-                    content=item.content,
-                    rank=rank,
-                    relevance_score=relevance_score,
-                    original_index=original_index,
-                    source_model=item.source_model,
-                    source_chunk=item.source_chunk
-                ))
-                seen_indices.add(original_index)
-                
-            except (ValueError, IndexError):
-                continue
         
-        # Sort by rank and limit to top_n
-        ranked_items.sort(key=lambda x: x.rank)
+        return voted_indices
+    
+    async def _get_votes_from_model(
+        self,
+        model: str,
+        items: list[MasterListItem],
+        bridge: str
+    ) -> list[int]:
+        """
+        Get votes from a single model.
         
-        # Re-number ranks to be sequential starting from 1
-        for i, item in enumerate(ranked_items[:top_n]):
-            item.rank = i + 1
+        Args:
+            model: The model to query
+            items: The items to vote on
+            bridge: The Bridge context
+            
+        Returns:
+            List of indices the model voted for
+        """
+        if not self._generate_callback:
+            logger.warning(f"No generate callback set, skipping model '{model}'")
+            return []
         
-        return ranked_items[:top_n]
+        prompt = self._build_voting_prompt(items, bridge)
+        max_index = max(item.index for item in items) if items else 0
+        
+        try:
+            response = await self._generate_callback(model, prompt)
+            votes = self._parse_vote_response(response, max_index)
+            logger.info(f"Model '{model}' voted for {len(votes)} items")
+            return votes
+        except Exception as e:
+            logger.error(f"Voting failed for model '{model}': {e}")
+            return []
     
     def _create_fallback_list(
         self,
@@ -297,28 +303,18 @@ Top {top_n} most relevant items:"""
         top_n: int,
         error: str
     ) -> RankedList:
-        """
-        Create a fallback ranked list from the deduplicated list.
-        
-        Requirements: 4.5 - Return deduplicated list with error indicator on failure
-        
-        Args:
-            dedup_list: The original deduplicated list
-            top_n: Number of items to include
-            error: Error message to include
-            
-        Returns:
-            RankedList with items in original order and error indicator
-        """
+        """Create a fallback ranked list from the deduplicated list."""
         items_to_include = dedup_list.items[:top_n]
         ranked_items = [
             RankedItem(
                 content=item.content,
                 rank=i + 1,
-                relevance_score=0.0,  # Unknown relevance
+                relevance_score=0.0,
                 original_index=item.index,
                 source_model=item.source_model,
-                source_chunk=item.source_chunk
+                source_chunk=item.source_chunk,
+                vote_count=0,
+                voted_by=[]
             )
             for i, item in enumerate(items_to_include)
         ]
@@ -327,7 +323,9 @@ Top {top_n} most relevant items:"""
             items=ranked_items,
             bridge=dedup_list.bridge,
             requested_top_n=top_n,
-            ranking_model=self._ranking_model,
+            ranking_model=self.ranking_model,
+            ranking_models=self._ranking_models,
+            vote_threshold=self._vote_threshold,
             ranking_time_s=0.0,
             error=error
         )
@@ -339,108 +337,132 @@ Top {top_n} most relevant items:"""
         top_n: Optional[int] = None
     ) -> RankedList:
         """
-        Get model to rank items by Bridge relevance.
-        
-        Requirements: 4.1 - Present deduplicated list to configured ranking model
-        Requirements: 4.2 - Prompt for top N items relevant to the Bridge
-        Requirements: 4.3 - Return ordered list with relevance scores
-        Requirements: 4.4 - Adjust output count based on user-specified N value
-        Requirements: 4.5 - Return deduplicated list with error indicator on failure
+        Have multiple models vote on item relevance.
         
         Args:
-            items: The deduplicated list to rank
+            items: The deduplicated list to vote on
             bridge: The Bridge context for relevance filtering
-            top_n: Number of top items to return (uses default if None)
+            top_n: Maximum items to return (items must still meet threshold)
             
         Returns:
-            RankedList with items ordered by relevance
+            RankedList with items that met vote threshold, sorted by votes
         """
         effective_top_n = top_n if top_n is not None else self._default_top_n
-        
-        # Ensure top_n doesn't exceed available items
-        effective_top_n = min(effective_top_n, len(items.items))
         
         if not items.items:
             return RankedList(
                 items=[],
                 bridge=bridge,
                 requested_top_n=effective_top_n,
-                ranking_model=self._ranking_model,
+                ranking_model=self.ranking_model,
+                ranking_models=self._ranking_models,
+                vote_threshold=self._vote_threshold,
                 ranking_time_s=0.0
             )
         
         logger.info(
-            f"Starting priority ranking with model '{self._ranking_model}' "
-            f"for top {effective_top_n} items from {len(items.items)} total"
+            f"Starting priority voting with {len(self._ranking_models)} models "
+            f"on {len(items.items)} items (threshold={self._vote_threshold})"
         )
         
         start_time = datetime.now()
         
-        # Swap to ranking model if callback is set
-        if self._swap_model_callback:
-            try:
-                await self._swap_model_callback(self._ranking_model)
-            except Exception as e:
-                error_msg = f"Failed to swap to ranking model: {e}"
-                logger.error(error_msg)
-                return self._create_fallback_list(items, effective_top_n, error_msg)
+        # Track votes per item: index -> {count, voted_by}
+        vote_counts: dict[int, dict] = {
+            item.index: {"count": 0, "voted_by": []}
+            for item in items.items
+        }
         
-        # Generate ranking
-        if not self._generate_callback:
-            error_msg = "No generate callback set"
-            logger.warning(error_msg)
-            return self._create_fallback_list(items, effective_top_n, error_msg)
+        # Get votes from each model
+        for model in self._ranking_models:
+            # Swap to the model
+            if self._swap_model_callback:
+                try:
+                    await self._swap_model_callback(model)
+                except Exception as e:
+                    logger.warning(f"Failed to swap to model '{model}': {e}")
+                    continue
+            
+            # Get votes
+            votes = await self._get_votes_from_model(model, items.items, bridge)
+            
+            # Record votes
+            for idx in votes:
+                if idx in vote_counts:
+                    vote_counts[idx]["count"] += 1
+                    vote_counts[idx]["voted_by"].append(model)
         
-        prompt = self._build_ranking_prompt(items.items, bridge, effective_top_n)
+        # Build index lookup
+        items_by_index: dict[int, MasterListItem] = {
+            item.index: item for item in items.items
+        }
         
-        try:
-            response = await self._generate_callback(self._ranking_model, prompt)
-            ranked_items = self._parse_ranking_response(
-                response, items.items, effective_top_n
-            )
-            
-            ranking_time = (datetime.now() - start_time).total_seconds()
-            
-            if not ranked_items:
-                # Parsing failed, return fallback
-                error_msg = "Failed to parse ranking response"
-                logger.warning(error_msg)
-                return self._create_fallback_list(items, effective_top_n, error_msg)
-            
-            logger.info(
-                f"Priority ranking complete: {len(ranked_items)} items ranked "
-                f"in {ranking_time:.2f}s"
-            )
-            
-            return RankedList(
-                items=ranked_items,
-                bridge=bridge,
-                requested_top_n=effective_top_n,
-                ranking_model=self._ranking_model,
-                ranking_time_s=ranking_time
-            )
-            
-        except Exception as e:
-            error_msg = f"Ranking failed: {e}"
-            logger.error(error_msg)
-            return self._create_fallback_list(items, effective_top_n, error_msg)
+        # Filter items meeting threshold and create RankedItems
+        ranked_items: list[RankedItem] = []
+        total_models = len(self._ranking_models)
+        
+        for idx, vote_info in vote_counts.items():
+            if vote_info["count"] >= self._vote_threshold:
+                item = items_by_index[idx]
+                ranked_items.append(RankedItem(
+                    content=item.content,
+                    rank=0,  # Will be set after sorting
+                    relevance_score=vote_info["count"] / total_models if total_models > 0 else 0.0,
+                    original_index=idx,
+                    source_model=item.source_model,
+                    source_chunk=item.source_chunk,
+                    vote_count=vote_info["count"],
+                    voted_by=vote_info["voted_by"]
+                ))
+        
+        # Sort by vote count (descending), then by original index (ascending)
+        ranked_items.sort(key=lambda x: (-x.vote_count, x.original_index))
+        
+        # Assign ranks and limit to top_n
+        for i, item in enumerate(ranked_items[:effective_top_n]):
+            item.rank = i + 1
+        
+        ranked_items = ranked_items[:effective_top_n]
+        
+        ranking_time = (datetime.now() - start_time).total_seconds()
+        
+        logger.info(
+            f"Priority voting complete: {len(ranked_items)} items met threshold "
+            f"({self._vote_threshold}+ votes) in {ranking_time:.2f}s"
+        )
+        
+        return RankedList(
+            items=ranked_items,
+            bridge=bridge,
+            requested_top_n=effective_top_n,
+            ranking_model=self.ranking_model,
+            ranking_models=self._ranking_models,
+            vote_threshold=self._vote_threshold,
+            ranking_time_s=ranking_time
+        )
 
 
 def create_priority_vote_system(
-    ranking_model: str,
-    default_top_n: int = 20
+    ranking_model: str = "",
+    ranking_models: Optional[list[str]] = None,
+    default_top_n: int = 20,
+    vote_threshold: int = 3
 ) -> PriorityVoteSystem:
     """
     Factory function to create a PriorityVoteSystem.
     
     Args:
-        ranking_model: Name of the model to use for ranking
-        default_top_n: Default number of top items to return
+        ranking_model: Single model name (backward compatibility)
+        ranking_models: List of model names for voting
+        default_top_n: Default max items to return
+        vote_threshold: Minimum votes required for inclusion
         
     Returns:
         Configured PriorityVoteSystem instance
     """
     return PriorityVoteSystem(
         ranking_model=ranking_model,
-        default_top_n=default_top_n
+        ranking_models=ranking_models,
+        default_top_n=default_top_n,
+        vote_threshold=vote_threshold
     )

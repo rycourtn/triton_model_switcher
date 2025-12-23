@@ -87,7 +87,8 @@ class JobSubmission:
         bridge: The Bridge context for relevance filtering
         extraction_models: Models to use for extraction
         slm_models: SLM models for deduplication voting
-        ranking_model: Model for priority ranking
+        ranking_models: Models for priority voting
+        vote_threshold: Minimum votes required for final list
         top_n: Number of top items to return
         chunk_size: Size of document chunks
         chunk_overlap: Overlap between chunks
@@ -96,7 +97,8 @@ class JobSubmission:
     bridge: str
     extraction_models: List[str] = field(default_factory=lambda: ["mistral_bls"])
     slm_models: List[str] = field(default_factory=lambda: ["mistral_bls"])
-    ranking_model: str = "mistral_bls"
+    ranking_models: List[str] = field(default_factory=lambda: ["mistral_bls", "llama_bls", "Qwen2_5_7B_Instruct_bls", "gemma_2_9b_it_bls"])
+    vote_threshold: int = 3
     top_n: int = 20
     chunk_size: int = 2000
     chunk_overlap: int = 200
@@ -186,15 +188,21 @@ class JobSubmissionRequest(BaseModel):
         default=["mistral_bls"],
         description="SLM models for deduplication voting"
     )
-    ranking_model: str = Field(
-        default="mistral_bls",
-        description="Model for priority ranking"
+    ranking_models: List[str] = Field(
+        default=["mistral_bls", "llama_bls", "Qwen2_5_7B_Instruct_bls", "gemma_2_9b_it_bls"],
+        description="Models for priority voting (each votes on relevance)"
+    )
+    vote_threshold: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description="Minimum votes required for item to be included in final list"
     )
     top_n: int = Field(
         default=20,
         ge=1,
         le=100,
-        description="Number of top items to return"
+        description="Maximum number of items to return"
     )
     chunk_size: int = Field(
         default=2000,
@@ -455,7 +463,8 @@ class PipelineJobManager:
             bridge=request.bridge,
             extraction_models=request.extraction_models,
             slm_models=request.slm_models,
-            ranking_model=request.ranking_model,
+            ranking_models=request.ranking_models,
+            vote_threshold=request.vote_threshold,
             top_n=request.top_n,
             chunk_size=request.chunk_size,
             chunk_overlap=request.chunk_overlap
@@ -660,7 +669,7 @@ class PipelineJobManager:
         )
     
     async def _run_ranking_phase(self, job: PipelineJob) -> None:
-        """Execute the ranking phase."""
+        """Execute the ranking phase with multi-model voting."""
         job.set_phase(JobPhase.RANKING, 0.0)
         start_time = datetime.now()
         
@@ -668,8 +677,9 @@ class PipelineJobManager:
             raise ValueError("No deduplicated list available for ranking")
         
         priority_system = PriorityVoteSystem(
-            ranking_model=job.submission.ranking_model,
-            default_top_n=job.submission.top_n
+            ranking_models=job.submission.ranking_models,
+            default_top_n=job.submission.top_n,
+            vote_threshold=job.submission.vote_threshold
         )
         
         # Set callbacks if available
@@ -685,14 +695,16 @@ class PipelineJobManager:
             top_n=job.submission.top_n
         )
         
-        if job.submission.ranking_model not in job.stats.models_used:
-            job.stats.models_used.append(job.submission.ranking_model)
+        # Add all ranking models to stats
+        for model in job.submission.ranking_models:
+            if model not in job.stats.models_used:
+                job.stats.models_used.append(model)
         job.stats.ranking_time_s = (datetime.now() - start_time).total_seconds()
         
         job.set_phase(JobPhase.RANKING, 1.0)
         logger.info(
-            f"Job {job.job_id}: Ranking complete, "
-            f"{len(job.ranked_list.items)} items ranked"
+            f"Job {job.job_id}: Voting complete, "
+            f"{len(job.ranked_list.items)} items met threshold ({job.submission.vote_threshold}+ votes)"
         )
     
     def _create_swap_callback(self, job: PipelineJob):

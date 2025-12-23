@@ -56,14 +56,14 @@ class MasterList:
 class EnsembleExtractor:
     """Coordinate multi-model extraction with Bridge context."""
     
-    DEFAULT_PROMPT_TEMPLATE = """Extract key points from the text below that are relevant to the given context.
-Return ONLY a JSON array of strings, nothing else.
+    DEFAULT_PROMPT_TEMPLATE = """Extract descriptive tags from the text below that are relevant to the given context.
+Return ONLY a JSON array of tag strings, nothing else.
 
 Context: {bridge}
 
 Text: {chunk_content}
 
-Output format: ["point 1", "point 2", ...]
+Output format: ["tag 1", "tag 2", ...]
 
 JSON array:"""
 

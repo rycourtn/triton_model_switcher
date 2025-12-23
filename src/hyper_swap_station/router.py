@@ -40,6 +40,8 @@ from .response_handler import (
 from .pipeline_api import get_pipeline_router, configure_job_manager
 from .preload import PreLoadSystem
 from .prompt_cache import prompt_cache
+from .batch_scheduler import BatchScheduler, batch_scheduler
+from .global_batch_queue import global_batch_queue
 
 # Configure logging without exposing sensitive information
 logging.basicConfig(
@@ -289,6 +291,109 @@ async def _pipeline_generate_callback(
         raise
 
 
+# Batch scheduler callbacks for model-centric processing
+
+async def _batch_load_model_callback(model: str) -> bool:
+    """
+    Callback for batch scheduler to load a model.
+    
+    Unloads current model first to free VRAM, then loads the new one.
+    """
+    global preload_system
+    
+    try:
+        await model_manager.initialize()
+        
+        current = model_manager.current_model
+        if current == model:
+            logger.info(f"Batch scheduler: Model '{model}' already loaded")
+            return True
+        
+        logger.info(f"Batch scheduler: Loading model '{model}' (current: '{current}')")
+        
+        # Unload current model first
+        if current:
+            logger.info(f"Batch scheduler: Unloading '{current}' to free VRAM...")
+            try:
+                await model_manager.scheduler.unload_model()
+                await asyncio.sleep(2.0)
+            except Exception as e:
+                logger.warning(f"Batch scheduler: Error unloading model: {e}")
+        
+        # Pre-load into RAM if available
+        if preload_system:
+            is_in_ram = await preload_system.verify_in_ram(model)
+            if not is_in_ram:
+                logger.info(f"Batch scheduler: Pre-loading {model} into RAM")
+                await preload_system.preload(model)
+        
+        # Load the model
+        success = await model_manager.scheduler.load_model(model)
+        
+        if success:
+            logger.info(f"Batch scheduler: Model '{model}' loaded successfully")
+        else:
+            logger.error(f"Batch scheduler: Failed to load model '{model}'")
+        
+        return success
+        
+    except Exception as e:
+        logger.error(f"Batch scheduler load failed: {e}")
+        return False
+
+
+async def _batch_unload_model_callback() -> bool:
+    """Callback for batch scheduler to unload the current model."""
+    try:
+        await model_manager.initialize()
+        current = model_manager.current_model
+        
+        if not current:
+            return True
+        
+        logger.info(f"Batch scheduler: Unloading model '{current}'")
+        success = await model_manager.scheduler.unload_model()
+        
+        if success:
+            await asyncio.sleep(2.0)  # Wait for VRAM to free
+        
+        return success
+        
+    except Exception as e:
+        logger.error(f"Batch scheduler unload failed: {e}")
+        return False
+
+
+async def _batch_generate_callback(
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    temperature: float
+) -> str:
+    """
+    Callback for batch scheduler to generate text.
+    
+    Assumes the model is already loaded by the scheduler.
+    """
+    try:
+        result = await model_manager.submit_request(
+            model=model,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            wait_for_result=True
+        )
+        
+        if "error" in result:
+            raise Exception(result["error"])
+        
+        return result.get("text", "")
+        
+    except Exception as e:
+        logger.error(f"Batch generate failed: {e}")
+        raise
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
@@ -375,10 +480,30 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Failed to configure pipeline job manager: {e}")
     
+    # Configure and start the batch scheduler for model-centric processing
+    try:
+        batch_scheduler.set_callbacks(
+            load_model=_batch_load_model_callback,
+            unload_model=_batch_unload_model_callback,
+            generate=_batch_generate_callback
+        )
+        batch_scheduler.start()
+        logger.info("Batch scheduler started for model-centric processing")
+    except Exception as e:
+        logger.error(f"Failed to start batch scheduler: {e}")
+    
     yield
     
     # Cleanup on shutdown
     logger.info("Shutting down Hyper-Swap Inference Station router...")
+    
+    # Stop batch scheduler
+    try:
+        batch_scheduler.stop()
+        logger.info("Batch scheduler stopped")
+    except Exception as e:
+        logger.error(f"Error stopping batch scheduler: {e}")
+    
     try:
         await model_manager.close()
         logger.info("Model manager closed")

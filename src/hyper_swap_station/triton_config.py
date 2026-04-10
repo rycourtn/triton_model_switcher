@@ -257,3 +257,246 @@ def validate_config_pbtxt(config_content: str) -> tuple[bool, list[str]]:
         errors.append("Missing name field")
     
     return len(errors) == 0, errors
+
+
+# =============================================================================
+# TensorRT Backend Configuration (for non-LLM models)
+# =============================================================================
+
+@dataclass
+class TensorRTModelConfig:
+    """Configuration for a TensorRT model."""
+    name: str
+    engine_path: str
+    model_type: str = "embedding"  # embedding, vision, classifier
+    max_batch_size: int = 8
+    
+    # Input/output specifications (auto-detected or manual)
+    inputs: list = field(default_factory=list)
+    outputs: list = field(default_factory=list)
+
+
+def generate_trt_config_pbtxt(
+    model_name: str,
+    model_type: str = "embedding",
+    max_batch_size: int = 8,
+) -> str:
+    """
+    Generate Triton config.pbtxt content for a TensorRT model.
+    
+    This is for non-LLM models using the standard tensorrt backend.
+    For LLM models, use the tensorrtllm backend instead.
+    
+    Args:
+        model_name: Name of the model for Triton
+        model_type: Type of model (embedding, vision, classifier)
+        max_batch_size: Maximum batch size
+        
+    Returns:
+        String content for config.pbtxt
+    """
+    if model_type == "embedding":
+        config = f'''name: "{model_name}"
+backend: "tensorrt"
+max_batch_size: {max_batch_size}
+
+input [
+  {{
+    name: "input_ids"
+    data_type: TYPE_INT64
+    dims: [-1]
+  }},
+  {{
+    name: "attention_mask"
+    data_type: TYPE_INT64
+    dims: [-1]
+  }}
+]
+
+output [
+  {{
+    name: "last_hidden_state"
+    data_type: TYPE_FP32
+    dims: [-1, -1]
+  }}
+]
+
+instance_group [
+  {{
+    count: 1
+    kind: KIND_GPU
+    gpus: [0]
+  }}
+]
+
+dynamic_batching {{
+  preferred_batch_size: [1, 2, 4, 8]
+  max_queue_delay_microseconds: 100
+}}
+'''
+    elif model_type == "vision":
+        config = f'''name: "{model_name}"
+backend: "tensorrt"
+max_batch_size: {max_batch_size}
+
+input [
+  {{
+    name: "pixel_values"
+    data_type: TYPE_FP32
+    dims: [3, 224, 224]
+  }}
+]
+
+output [
+  {{
+    name: "logits"
+    data_type: TYPE_FP32
+    dims: [-1]
+  }}
+]
+
+instance_group [
+  {{
+    count: 1
+    kind: KIND_GPU
+    gpus: [0]
+  }}
+]
+
+dynamic_batching {{
+  preferred_batch_size: [1, 2, 4, 8]
+  max_queue_delay_microseconds: 100
+}}
+'''
+    elif model_type == "classifier":
+        config = f'''name: "{model_name}"
+backend: "tensorrt"
+max_batch_size: {max_batch_size}
+
+input [
+  {{
+    name: "input_ids"
+    data_type: TYPE_INT64
+    dims: [-1]
+  }},
+  {{
+    name: "attention_mask"
+    data_type: TYPE_INT64
+    dims: [-1]
+  }}
+]
+
+output [
+  {{
+    name: "logits"
+    data_type: TYPE_FP32
+    dims: [-1]
+  }}
+]
+
+instance_group [
+  {{
+    count: 1
+    kind: KIND_GPU
+    gpus: [0]
+  }}
+]
+
+dynamic_batching {{
+  preferred_batch_size: [1, 2, 4, 8]
+  max_queue_delay_microseconds: 100
+}}
+'''
+    else:
+        raise ValueError(f"Unknown model type: {model_type}")
+    
+    return config
+
+
+def create_trt_model_directory(
+    model_name: str,
+    engine_path: Path,
+    triton_models_dir: Path,
+    model_type: str = "embedding",
+    max_batch_size: int = 8,
+) -> Path:
+    """
+    Create Triton directory structure for a TensorRT model.
+    
+    Creates the structure:
+        /models/{name}/config.pbtxt
+        /models/{name}/1/model.plan
+    
+    Args:
+        model_name: Name for the Triton model (should be sanitized)
+        engine_path: Path to the TensorRT engine (.plan file)
+        triton_models_dir: Base directory for Triton models
+        model_type: Type of model (embedding, vision, classifier)
+        max_batch_size: Maximum batch size
+        
+    Returns:
+        Path to the created model directory
+    """
+    import shutil
+    
+    model_dir = triton_models_dir / model_name
+    version_dir = model_dir / "1"
+    
+    # Create directories
+    version_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Copy engine file
+    dest_engine = version_dir / "model.plan"
+    shutil.copy2(engine_path, dest_engine)
+    
+    # Generate and write config.pbtxt
+    config_content = generate_trt_config_pbtxt(
+        model_name=model_name,
+        model_type=model_type,
+        max_batch_size=max_batch_size,
+    )
+    
+    config_path = model_dir / "config.pbtxt"
+    with open(config_path, "w") as f:
+        f.write(config_content)
+    
+    return model_dir
+
+
+def detect_model_backend(model_dir: Path) -> str:
+    """
+    Detect which backend a model should use.
+    
+    Returns:
+        "tensorrtllm" for LLM models
+        "tensorrt" for non-LLM models (embedding, vision)
+        "vllm" for unoptimized HuggingFace models
+    """
+    # Check for TRT-LLM engine files
+    if (model_dir / "1" / "rank0.engine").exists():
+        return "tensorrtllm"
+    
+    # Check for TensorRT engine
+    if (model_dir / "1" / "model.plan").exists():
+        return "tensorrt"
+    
+    # Check config.json for architecture
+    config_path = model_dir / "config.json"
+    if config_path.exists():
+        import json
+        try:
+            with open(config_path) as f:
+                config = json.load(f)
+            arch = config.get("architectures", [""])[0].lower()
+            
+            # LLM architectures
+            llm_keywords = ["llama", "mistral", "gpt", "falcon", "mpt", "phi", "qwen", "gemma"]
+            if any(kw in arch for kw in llm_keywords):
+                return "vllm"  # Use vLLM for unoptimized LLMs
+            
+            # Non-LLM architectures
+            return "vllm"  # Default to vLLM, can be converted to TRT
+        except (json.JSONDecodeError, IOError):
+            pass
+    
+    return "vllm"  # Default

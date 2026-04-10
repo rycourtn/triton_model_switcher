@@ -19,6 +19,7 @@ Requirements: 9.5 - Return error details and any partial results on failure
 """
 
 import asyncio
+import json
 import logging
 import uuid
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Optional, Any, Dict, List, Callable, Awaitable
 
+import httpx
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -36,6 +38,7 @@ from .ensemble_extractor import EnsembleExtractor  # For legacy PipelineJobManag
 from .similarity_vote import SimilarityVoteSystem, DeduplicatedList
 from .priority_vote import PriorityVoteSystem, RankedList, RankedItem
 from .global_batch_queue import GlobalBatchQueue, global_batch_queue
+from .database import JobRepository, init_database, DatabasePool
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +82,8 @@ class JobSubmission:
     """Job submission parameters."""
     document: str
     bridge: str
-    extraction_models: List[str] = field(default_factory=lambda: ["mistral_bls"])
-    slm_models: List[str] = field(default_factory=lambda: ["mistral_bls"])
+    extraction_models: List[str] = field(default_factory=list)
+    slm_models: List[str] = field(default_factory=list)
     ranking_models: List[str] = field(default_factory=lambda: [
         "mistral_bls", "Qwen2_5_7B_Instruct_bls", "gemma_2_9b_it_bls", "Phi_3_small_8k_instruct_bls"
     ])
@@ -88,6 +91,8 @@ class JobSubmission:
     top_n: int = 20
     chunk_size: int = 2000
     chunk_overlap: int = 200
+    items: Optional[List[str]] = None  # Pre-extracted items for ranking-only mode
+    callback_url: Optional[str] = None  # URL to send results when job completes
 
 
 @dataclass
@@ -139,16 +144,22 @@ class JobResult:
 # Pydantic models for API request/response validation
 
 class JobSubmissionRequest(BaseModel):
-    """Request model for job submission."""
-    document: str = Field(..., description="Document content to process")
+    """Request model for job submission.
+    
+    Two modes:
+    1. Full pipeline: provide 'document' + extraction_models + slm_models + ranking_models
+    2. Ranking only: provide 'items' (list of strings) + ranking_models, leave extraction_models and slm_models empty
+    """
+    document: Optional[str] = Field(default=None, description="Document content to process (for full pipeline)")
+    items: Optional[List[str]] = Field(default=None, description="Pre-extracted items to rank (skips extraction/dedup)")
     bridge: str = Field(..., description="Bridge context for relevance filtering")
     extraction_models: List[str] = Field(
-        default=["mistral_bls"],
-        description="Models to use for extraction"
+        default=[],
+        description="Models to use for extraction (empty = skip extraction)"
     )
     slm_models: List[str] = Field(
-        default=["mistral_bls"],
-        description="SLM models for deduplication voting"
+        default=[],
+        description="SLM models for deduplication voting (empty = skip dedup)"
     )
     ranking_models: List[str] = Field(
         default=["mistral_bls", "Qwen2_5_7B_Instruct_bls", "gemma_2_9b_it_bls", "Phi_3_small_8k_instruct_bls"],
@@ -158,6 +169,7 @@ class JobSubmissionRequest(BaseModel):
     top_n: int = Field(default=20, ge=1, le=100)
     chunk_size: int = Field(default=2000, ge=100, le=10000)
     chunk_overlap: int = Field(default=200, ge=0, le=1000)
+    callback_url: Optional[str] = Field(default=None, description="URL to send results when job completes")
 
 
 class JobSubmissionResponse(BaseModel):
@@ -510,6 +522,407 @@ class BatchPipelineJobManager:
         )
 
 
+class PostgresPipelineJobManager:
+    """
+    Postgres-backed job manager with persistence.
+    
+    Jobs are stored in PostgreSQL, surviving server restarts.
+    In-memory cache is used for active jobs during processing.
+    """
+    
+    def __init__(self, batch_queue: Optional[GlobalBatchQueue] = None):
+        self._active_jobs: Dict[str, PipelineJob] = {}  # In-memory cache for running jobs
+        self._lock = asyncio.Lock()
+        self._batch_queue = batch_queue or global_batch_queue
+        self._db_initialized = False
+    
+    async def _ensure_db(self):
+        """Initialize database on first use."""
+        if not self._db_initialized:
+            await init_database()
+            self._db_initialized = True
+    
+    async def submit_job(self, request: JobSubmissionRequest) -> str:
+        """Submit a new pipeline job with Postgres persistence.
+        
+        Supports two modes:
+        1. Full pipeline: document + extraction_models + slm_models + ranking_models
+        2. Ranking only: items + ranking_models (extraction_models and slm_models empty)
+        """
+        await self._ensure_db()
+        
+        # Determine mode based on what's provided
+        has_items = request.items and len(request.items) > 0
+        has_document = request.document and request.document.strip()
+        has_extraction = request.extraction_models and len(request.extraction_models) > 0
+        has_dedup = request.slm_models and len(request.slm_models) > 0
+        
+        # Validate input combinations
+        if not request.bridge or not request.bridge.strip():
+            raise ValueError("Bridge context is required")
+        
+        if has_items:
+            # Ranking-only mode: items provided
+            if has_extraction or has_dedup:
+                raise ValueError("When providing 'items', extraction_models and slm_models must be empty")
+            if not request.ranking_models:
+                raise ValueError("ranking_models is required")
+            document = ""  # No document needed for ranking-only
+        elif has_document:
+            # Full pipeline mode
+            if not has_extraction:
+                raise ValueError("extraction_models is required when providing a document")
+            if request.chunk_overlap >= request.chunk_size:
+                raise ValueError("Chunk overlap must be less than chunk size")
+            document = request.document
+        else:
+            raise ValueError("Must provide either 'document' (for full pipeline) or 'items' (for ranking only)")
+        
+        job_id = str(uuid.uuid4())
+        
+        # Persist to Postgres
+        await JobRepository.create_job(
+            job_id=job_id,
+            document=document,
+            bridge=request.bridge,
+            extraction_models=request.extraction_models or [],
+            slm_models=request.slm_models or [],
+            ranking_models=request.ranking_models,
+            vote_threshold=request.vote_threshold,
+            top_n=request.top_n,
+            chunk_size=request.chunk_size,
+            chunk_overlap=request.chunk_overlap,
+            callback_url=request.callback_url,
+        )
+        
+        # Create in-memory job for processing
+        submission = JobSubmission(
+            document=document,
+            bridge=request.bridge,
+            extraction_models=request.extraction_models or [],
+            slm_models=request.slm_models or [],
+            ranking_models=request.ranking_models,
+            vote_threshold=request.vote_threshold,
+            top_n=request.top_n,
+            chunk_size=request.chunk_size,
+            chunk_overlap=request.chunk_overlap,
+            items=request.items,  # Pass through for ranking-only mode
+            callback_url=request.callback_url,  # URL to send results when complete
+        )
+        job = PipelineJob(job_id, submission)
+        
+        async with self._lock:
+            self._active_jobs[job_id] = job
+        
+        # Start job execution in background
+        asyncio.create_task(self._execute_job_batch(job_id))
+        
+        mode = "ranking-only" if has_items else "full-pipeline"
+        logger.info(f"Job {job_id} submitted with Postgres persistence ({mode})")
+        return job_id
+    
+    async def get_job_status(self, job_id: str) -> JobStatus:
+        """Get job status from memory (if active) or database."""
+        await self._ensure_db()
+        
+        # Check in-memory cache first for active jobs
+        async with self._lock:
+            if job_id in self._active_jobs:
+                return self._active_jobs[job_id].get_status()
+        
+        # Fall back to database for completed/historical jobs
+        row = await JobRepository.get_job(job_id)
+        if not row:
+            raise KeyError(f"Job {job_id} not found")
+        
+        return JobStatus(
+            job_id=str(row["job_id"]),
+            phase=JobPhase(row["phase"]),
+            progress=row["progress"],
+            partial_results=None,  # Not stored in DB for completed jobs
+            error=row["error"]
+        )
+    
+    async def get_job_result(self, job_id: str) -> JobResult:
+        """Get job result from memory (if active) or database."""
+        await self._ensure_db()
+        
+        # Check in-memory cache first
+        async with self._lock:
+            if job_id in self._active_jobs:
+                job = self._active_jobs[job_id]
+                if job.phase == JobPhase.FAILED:
+                    raise ValueError(f"Job failed: {job.error}")
+                if job.phase != JobPhase.COMPLETE:
+                    raise ValueError(f"Job not complete, current phase: {job.phase.value}")
+                result = job.get_result()
+                if result:
+                    return result
+        
+        # Fall back to database
+        row = await JobRepository.get_job(job_id)
+        if not row:
+            raise KeyError(f"Job {job_id} not found")
+        
+        if row["phase"] == "failed":
+            raise ValueError(f"Job failed: {row['error']}")
+        if row["phase"] != "complete":
+            raise ValueError(f"Job not complete, current phase: {row['phase']}")
+        
+        if not row["results"]:
+            raise ValueError("Job result not available")
+        
+        # Reconstruct result from JSONB (asyncpg returns JSONB as string)
+        raw_results = row["results"]
+        if isinstance(raw_results, str):
+            results_data = json.loads(raw_results)
+        elif isinstance(raw_results, dict):
+            results_data = raw_results
+        else:
+            results_data = {}
+        ranked_items = [
+            RankedItem(
+                content=item["content"],
+                rank=item["rank"],
+                relevance_score=item["relevance_score"],
+                original_index=item["original_index"],
+                source_model=item["source_model"],
+                source_chunk=item["source_chunk"],
+                vote_count=item.get("vote_count", 0),
+                voted_by=item.get("voted_by", [])
+            )
+            for item in results_data.get("ranked_items", [])
+        ]
+        
+        stats_data = results_data.get("stats", {})
+        stats = PipelineStats(
+            total_chunks=stats_data.get("total_chunks", 0),
+            extraction_time_s=stats_data.get("extraction_time_s", 0.0),
+            dedup_time_s=stats_data.get("dedup_time_s", 0.0),
+            ranking_time_s=stats_data.get("ranking_time_s", 0.0),
+            models_used=stats_data.get("models_used", []),
+            swaps_performed=stats_data.get("swaps_performed", 0),
+            tasks_submitted=stats_data.get("tasks_submitted", 0)
+        )
+        
+        return JobResult(job_id=job_id, ranked_items=ranked_items, stats=stats)
+    
+    async def _send_callback(self, job_id: str, callback_url: str, payload: Dict[str, Any]) -> None:
+        """Send results to the callback URL."""
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                response = await client.post(
+                    callback_url,
+                    json=payload,
+                    headers={"Content-Type": "application/json"}
+                )
+                if response.status_code >= 400:
+                    logger.warning(f"Job {job_id}: Callback to {callback_url} returned {response.status_code}")
+                else:
+                    logger.info(f"Job {job_id}: Callback sent to {callback_url}")
+        except Exception as e:
+            logger.error(f"Job {job_id}: Failed to send callback to {callback_url}: {e}")
+    
+    async def _submit_task_to_queue(
+        self,
+        job_id: str,
+        model: str,
+        prompt: str,
+        max_tokens: int,
+        temperature: float
+    ) -> asyncio.Future:
+        """Submit a task to the global batch queue."""
+        task = await self._batch_queue.submit(
+            job_id=job_id,
+            model=model,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            temperature=temperature
+        )
+        return task.future
+    
+    async def _execute_job_batch(self, job_id: str) -> None:
+        """Execute a pipeline job with database persistence.
+        
+        Supports two modes:
+        1. Full pipeline: chunking → extraction → deduplication → ranking
+        2. Ranking only: convert items to DeduplicatedList → ranking
+        """
+        async with self._lock:
+            job = self._active_jobs.get(job_id)
+            if not job:
+                return
+        
+        try:
+            # Check if this is ranking-only mode
+            is_ranking_only = (
+                job.submission.items and 
+                len(job.submission.items) > 0 and
+                not job.submission.extraction_models
+            )
+            
+            if is_ranking_only:
+                # Ranking-only mode: convert items directly to DeduplicatedList
+                logger.info(f"Job {job_id}: Running in ranking-only mode with {len(job.submission.items)} items")
+                job.set_phase(JobPhase.RANKING, 0.0)
+                job.started_at = datetime.now()
+                
+                # Convert string items to MasterListItem format
+                from .batch_extractor import MasterListItem
+                master_items = [
+                    MasterListItem(
+                        index=i,
+                        content=text,
+                        source_model="user_provided",
+                        source_chunk=0
+                    )
+                    for i, text in enumerate(job.submission.items)
+                ]
+                
+                # Create DeduplicatedList directly (no merge history since no dedup was done)
+                job.deduplicated_list = DeduplicatedList(
+                    items=master_items,
+                    merge_history=[],
+                    original_count=len(master_items),
+                    bridge=job.submission.bridge
+                )
+                
+                await JobRepository.update_phase(job_id, "ranking", 0.0, started_at=job.started_at)
+                
+            else:
+                # Full pipeline mode
+                # Phase 1: Chunking
+                await self._run_chunking_phase(job)
+                await JobRepository.update_phase(
+                    job_id, "chunking", 1.0, started_at=job.started_at
+                )
+                
+                # Phase 2: Extraction
+                await self._run_extraction_phase_batch(job)
+                await JobRepository.update_phase(job_id, "extraction", 1.0)
+                
+                if not job.master_list or not job.master_list.items:
+                    raise ValueError("Extraction produced no items")
+                
+                # Phase 3: Deduplication (skip if no slm_models)
+                if job.submission.slm_models:
+                    await self._run_deduplication_phase_batch(job)
+                    await JobRepository.update_phase(job_id, "deduplication", 1.0)
+                else:
+                    # Skip dedup: convert master_list to deduplicated_list directly
+                    logger.info(f"Job {job_id}: Skipping deduplication (no slm_models)")
+                    job.deduplicated_list = DeduplicatedList(
+                        items=job.master_list.items,
+                        merge_history=[],
+                        original_count=len(job.master_list.items),
+                        bridge=job.submission.bridge
+                    )
+                
+                if not job.deduplicated_list or not job.deduplicated_list.items:
+                    raise ValueError("Deduplication produced no items")
+            
+            # Phase 4: Ranking (always runs)
+            await self._run_ranking_phase_batch(job)
+            
+            # Store final results in database
+            job.set_phase(JobPhase.COMPLETE, 1.0)
+            result = job.get_result()
+            if result:
+                await JobRepository.set_results(job_id, result.to_dict())
+            
+            logger.info(f"Job {job_id} completed and persisted to database")
+            
+            # Send results to callback URL if provided
+            if job.submission.callback_url and result:
+                await self._send_callback(job_id, job.submission.callback_url, result.to_dict())
+            
+        except Exception as e:
+            logger.error(f"Job {job_id} failed: {e}")
+            job.set_error(str(e))
+            await JobRepository.set_error(job_id, str(e))
+            
+            # Send error to callback URL if provided
+            if job.submission.callback_url:
+                await self._send_callback(job_id, job.submission.callback_url, {
+                    "job_id": job_id,
+                    "phase": "failed",
+                    "error": str(e)
+                })
+        
+        finally:
+            # Remove from active cache after completion
+            async with self._lock:
+                self._active_jobs.pop(job_id, None)
+    
+    async def _run_chunking_phase(self, job: PipelineJob) -> None:
+        """Execute the chunking phase."""
+        job.set_phase(JobPhase.CHUNKING, 0.0)
+        chunker = Chunker(
+            chunk_size=job.submission.chunk_size,
+            overlap=job.submission.chunk_overlap
+        )
+        job.chunks = chunker.chunk(job.submission.document)
+        job.stats.total_chunks = len(job.chunks)
+        job.set_phase(JobPhase.CHUNKING, 1.0)
+        logger.info(f"Job {job.job_id}: Chunking complete, {len(job.chunks)} chunks")
+    
+    async def _run_extraction_phase_batch(self, job: PipelineJob) -> None:
+        """Execute extraction using batch queue."""
+        job.set_phase(JobPhase.EXTRACTION, 0.0)
+        start_time = datetime.now()
+        
+        extractor = BatchExtractor(
+            models=job.submission.extraction_models,
+            bridge=job.submission.bridge
+        )
+        extractor.set_submit_callback(self._submit_task_to_queue)
+        job.master_list = await extractor.extract(job.job_id, job.chunks)
+        
+        job.stats.models_used = job.submission.extraction_models.copy()
+        job.stats.extraction_time_s = (datetime.now() - start_time).total_seconds()
+        job.stats.tasks_submitted += len(job.submission.extraction_models) * len(job.chunks)
+        job.set_phase(JobPhase.EXTRACTION, 1.0)
+    
+    async def _run_deduplication_phase_batch(self, job: PipelineJob) -> None:
+        """Execute deduplication using batch queue."""
+        job.set_phase(JobPhase.DEDUPLICATION, 0.0)
+        start_time = datetime.now()
+        
+        similarity_system = SimilarityVoteSystem(slm_models=job.submission.slm_models)
+        similarity_system.set_callbacks(submit_task=self._submit_task_to_queue)
+        job.deduplicated_list = await similarity_system.deduplicate_batch(job.job_id, job.master_list)
+        
+        job.stats.models_used.extend(job.submission.slm_models)
+        job.stats.dedup_time_s = (datetime.now() - start_time).total_seconds()
+        job.stats.tasks_submitted += len(job.submission.slm_models)
+        job.set_phase(JobPhase.DEDUPLICATION, 1.0)
+    
+    async def _run_ranking_phase_batch(self, job: PipelineJob) -> None:
+        """Execute ranking using batch queue."""
+        job.set_phase(JobPhase.RANKING, 0.0)
+        start_time = datetime.now()
+        
+        priority_system = PriorityVoteSystem(
+            ranking_models=job.submission.ranking_models,
+            default_top_n=job.submission.top_n,
+            vote_threshold=job.submission.vote_threshold
+        )
+        priority_system.set_callbacks(submit_task=self._submit_task_to_queue)
+        job.ranked_list = await priority_system.rank_batch(
+            job_id=job.job_id,
+            items=job.deduplicated_list,
+            bridge=job.submission.bridge,
+            top_n=job.submission.top_n
+        )
+        
+        for model in job.submission.ranking_models:
+            if model not in job.stats.models_used:
+                job.stats.models_used.append(model)
+        job.stats.ranking_time_s = (datetime.now() - start_time).total_seconds()
+        job.stats.tasks_submitted += len(job.submission.ranking_models)
+        job.set_phase(JobPhase.RANKING, 1.0)
+
+
 # Legacy job manager for backward compatibility (serial processing)
 class PipelineJobManager:
     """Legacy serial job manager - processes one model at a time per job."""
@@ -662,24 +1075,36 @@ class PipelineJobManager:
 
 
 # Global job manager instances
-# Use batch_job_manager for model-centric batch processing (recommended)
+# Use postgres_job_manager for persistent storage (recommended for production)
+# Use batch_job_manager for model-centric batch processing (in-memory)
 # Use job_manager for legacy serial processing
+postgres_job_manager = PostgresPipelineJobManager()
 batch_job_manager = BatchPipelineJobManager()
 job_manager = PipelineJobManager()
 
-# Default to batch mode
+# Default to postgres mode for persistence
 _use_batch_mode = True
+_use_postgres_mode = True
 
 
 def set_batch_mode(enabled: bool) -> None:
-    """Enable or disable batch processing mode."""
+    """Enable or disable batch processing mode (in-memory)."""
     global _use_batch_mode
     _use_batch_mode = enabled
     logger.info(f"Pipeline batch mode: {'enabled' if enabled else 'disabled'}")
 
 
+def set_postgres_mode(enabled: bool) -> None:
+    """Enable or disable Postgres persistence mode."""
+    global _use_postgres_mode
+    _use_postgres_mode = enabled
+    logger.info(f"Pipeline Postgres mode: {'enabled' if enabled else 'disabled'}")
+
+
 def get_active_job_manager():
     """Get the currently active job manager based on mode."""
+    if _use_postgres_mode:
+        return postgres_job_manager
     return batch_job_manager if _use_batch_mode else job_manager
 
 
@@ -706,21 +1131,23 @@ async def submit_job(request: JobSubmissionRequest) -> JobSubmissionResponse:
 async def get_job_status(job_id: str) -> JobStatusResponse:
     """Get current status of a pipeline job."""
     try:
-        # Try batch manager first, then legacy
-        try:
-            status = await batch_job_manager.get_job_status(job_id)
-        except KeyError:
-            status = await job_manager.get_job_status(job_id)
+        # Try postgres manager first, then batch, then legacy
+        for manager in [postgres_job_manager, batch_job_manager, job_manager]:
+            try:
+                status = await manager.get_job_status(job_id)
+                return JobStatusResponse(
+                    job_id=status.job_id,
+                    phase=status.phase.value,
+                    progress=status.progress,
+                    partial_results=status.partial_results,
+                    error=status.error
+                )
+            except KeyError:
+                continue
         
-        return JobStatusResponse(
-            job_id=status.job_id,
-            phase=status.phase.value,
-            progress=status.progress,
-            partial_results=status.partial_results,
-            error=status.error
-        )
-    except KeyError:
         raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error getting job status: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -730,33 +1157,45 @@ async def get_job_status(job_id: str) -> JobStatusResponse:
 async def get_job_results(job_id: str) -> JSONResponse:
     """Get final results of a completed pipeline job."""
     try:
-        # Try batch manager first, then legacy
-        try:
-            result = await batch_job_manager.get_job_result(job_id)
-        except KeyError:
-            result = await job_manager.get_job_result(job_id)
+        # Try postgres manager first, then batch, then legacy
+        result = None
+        last_error = None
         
-        return JSONResponse(status_code=200, content=result.to_dict())
-        
-    except KeyError:
-        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
-    except ValueError as e:
-        try:
+        for manager in [postgres_job_manager, batch_job_manager, job_manager]:
             try:
-                status = await batch_job_manager.get_job_status(job_id)
+                result = await manager.get_job_result(job_id)
+                break
             except KeyError:
-                status = await job_manager.get_job_status(job_id)
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "job_id": job_id,
-                    "error": str(e),
-                    "phase": status.phase.value,
-                    "partial_results": status.partial_results
-                }
-            )
-        except Exception:
-            raise HTTPException(status_code=400, detail=str(e))
+                continue
+            except ValueError as e:
+                last_error = e
+                break
+        
+        if result:
+            return JSONResponse(status_code=200, content=result.to_dict())
+        
+        if last_error:
+            # Job exists but not complete or failed
+            for manager in [postgres_job_manager, batch_job_manager, job_manager]:
+                try:
+                    status = await manager.get_job_status(job_id)
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "job_id": job_id,
+                            "error": str(last_error),
+                            "phase": status.phase.value,
+                            "partial_results": status.partial_results
+                        }
+                    )
+                except KeyError:
+                    continue
+            raise HTTPException(status_code=400, detail=str(last_error))
+        
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+        
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error getting job results: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -771,9 +1210,38 @@ async def get_queue_stats() -> JSONResponse:
             "queue_depth": global_batch_queue.get_queue_depth(),
             "queue_by_model": global_batch_queue.get_queue_depth_by_model(),
             "models_with_tasks": global_batch_queue.get_models_with_tasks(),
-            "batch_mode_enabled": _use_batch_mode
+            "batch_mode_enabled": _use_batch_mode,
+            "postgres_mode_enabled": _use_postgres_mode
         }
     )
+
+
+@pipeline_router.get("/jobs")
+async def list_jobs(phase: Optional[str] = None, limit: int = 100) -> JSONResponse:
+    """List jobs from the database."""
+    try:
+        await postgres_job_manager._ensure_db()
+        jobs = await JobRepository.list_jobs(phase=phase, limit=limit)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "jobs": [
+                    {
+                        "job_id": str(j["job_id"]),
+                        "phase": j["phase"],
+                        "progress": j["progress"],
+                        "error": j["error"],
+                        "created_at": j["created_at"].isoformat() if j["created_at"] else None,
+                        "completed_at": j["completed_at"].isoformat() if j["completed_at"] else None,
+                    }
+                    for j in jobs
+                ],
+                "count": len(jobs)
+            }
+        )
+    except Exception as e:
+        logger.error(f"Error listing jobs: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 def get_pipeline_router() -> APIRouter:

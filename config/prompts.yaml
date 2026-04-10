@@ -1,0 +1,394 @@
+# # Prompt Configuration for Ensemble Document Pipeline
+# # 
+# # Set active_profile to switch between modes: "tags" or "documents"
+# # Available placeholders:
+# #   - {bridge}: The context/topic for relevance filtering
+# #   - {chunk_content}: The text chunk being processed
+# #   - {items_list}: Numbered list of items for voting phases
+
+# active_profile: tags
+
+# # =============================================================================
+# # PROFILES - Add your own profiles here
+# # =============================================================================
+# profiles:
+#   # ---------------------------------------------------------------------------
+#   # TAGS MODE - Extract short descriptive tags
+#   # ---------------------------------------------------------------------------
+#   tags:
+#     extraction: |
+#       Extract descriptive tags from the text below that are relevant to the given context.
+#       Return ONLY a JSON array of tag strings, nothing else.
+
+#       Context: {bridge}
+
+#       Text: {chunk_content}
+
+#       Output format: ["tag 1", "tag 2", ...]
+
+#       JSON array:
+
+#     similarity_vote: |
+#       You are identifying duplicate tags in a list.
+
+#       Below is a numbered list of tags. Find pairs of tags that mean the same thing or are redundant.
+
+#       For each pair of duplicates, output in this exact format:
+#       DUPLICATE: [index1], [index2]
+
+#       Only report tags that are truly equivalent or redundant.
+#       If there are no duplicates, respond with "NO DUPLICATES FOUND".
+
+#       Tags to analyze:
+#       {items_list}
+
+#       Duplicate pairs:
+
+#     priority_vote: |
+#       You are selecting relevant tags for a topic.
+
+#       Topic: {bridge}
+
+#       Below is a numbered list of tags. Select ALL tags that are relevant to the topic above.
+
+#       Output ONLY the indices of relevant tags as a JSON array of numbers.
+#       Example: [0, 3, 5, 7]
+
+#       If no tags are relevant, output: []
+
+#       Tags to evaluate:
+#       {items_list}
+
+#       Relevant tag indices (JSON array):
+
+#   # ---------------------------------------------------------------------------
+#   # DOCUMENTS MODE - Find important document sections/passages
+#   # ---------------------------------------------------------------------------
+#   documents:
+#     extraction: |
+#       Identify the most important passages or key points from the text below that relate to the given context.
+#       Return ONLY a JSON array of strings, each being a key finding or important passage.
+
+#       Context: {bridge}
+
+#       Text: {chunk_content}
+
+#       Output format: ["key point 1", "key point 2", ...]
+
+#       JSON array:
+
+#     similarity_vote: |
+#       You are identifying duplicate or redundant points in a list.
+
+#       Below is a numbered list of key points. Find pairs that convey the same information or are redundant.
+
+#       For each pair of duplicates, output in this exact format:
+#       DUPLICATE: [index1], [index2]
+
+#       Only report points that are truly equivalent or redundant.
+#       If there are no duplicates, respond with "NO DUPLICATES FOUND".
+
+#       Points to analyze:
+#       {items_list}
+
+#       Duplicate pairs:
+
+#     priority_vote: |
+#       You are selecting the most important points for a topic.
+
+#       Topic: {bridge}
+
+#       Below is a numbered list of key points. Select ALL points that are highly relevant and important to the topic above.
+
+#       Output ONLY the indices of important points as a JSON array of numbers.
+#       Example: [0, 3, 5, 7]
+
+#       If no points are relevant, output: []
+
+#       Points to evaluate:
+#       {items_list}
+
+#       Relevant point indices (JSON array):
+
+# # =============================================================================
+# # LEGACY FORMAT (fallback if no profile specified)
+# # =============================================================================
+# extraction: |
+#   Extract descriptive tags from the text below that are relevant to the given context.
+#   Return ONLY a JSON array of tag strings, nothing else.
+
+#   Context: {bridge}
+
+#   Text: {chunk_content}
+
+#   Output format: ["tag 1", "tag 2", ...]
+
+#   JSON array:
+
+# # =============================================================================
+# # SIMILARITY VOTE PROMPT  
+# # Used by: SimilarityVoteSystem
+# # Purpose: Identify duplicate/redundant items for merging
+# # =============================================================================
+# similarity_vote: |
+#   You are identifying duplicate tags in a list.
+
+#   Below is a numbered list of tags. Find pairs of tags that mean the same thing or are redundant.
+
+#   For each pair of duplicates, output in this exact format:
+#   DUPLICATE: [index1], [index2]
+
+#   Only report tags that are truly equivalent or redundant.
+#   If there are no duplicates, respond with "NO DUPLICATES FOUND".
+
+#   Tags to analyze:
+#   {items_list}
+
+#   Duplicate pairs:
+
+# # =============================================================================
+# # PRIORITY VOTE PROMPT
+# # Used by: PriorityVoteSystem
+# # Purpose: Vote on which items are relevant to the bridge context
+# # =============================================================================
+# priority_vote: |
+#   You are selecting relevant tags for a topic.
+
+#   Topic: {bridge}
+
+#   Below is a numbered list of tags. Select ALL tags that are relevant to the topic above.
+
+#   Output ONLY the indices of relevant tags as a JSON array of numbers.
+#   Example: [0, 3, 5, 7]
+
+#   If no tags are relevant, output: []
+
+#   Tags to evaluate:
+#   {items_list}
+
+  # Relevant tag indices (JSON array):
+
+
+
+
+
+
+
+
+
+
+
+# Prompt Configuration for Ensemble Document Pipeline
+# Refined for:
+#   1. Atmospheric/Advertising Tags (Vibes, Aesthetics, Selling Points)
+#   2. High-Precision Technical Extraction (Metrics, Equations, Hard Data)
+
+active_profile: podcast_quotes
+
+profiles:
+  # ---------------------------------------------------------------------------
+  # TAGS MODE - Atmospheric & Marketing Vibe
+  # ---------------------------------------------------------------------------
+  tags:
+    extraction: |
+      You are a creative marketing strategist. Your goal is to extract "Atmospheric Tags" that capture the vibe, aesthetic, and unique selling points of the text.
+
+      Rules:
+      1. Avoid generic labels (e.g., instead of "Coffee Shop", use "Rustic Coffee House").
+      2. Focus on sensory details (taste, smell, visuals) and emotional appeal.
+      3. Capture the "soul" of the business or place (e.g., "Family Heritage", "Sun-Drenched Patio").
+      4. Keep tags short (2-4 words) and punchy, suitable for an Instagram hashtag or ad copy.
+      5. Return strictly valid JSON.
+
+      Context: {bridge}
+
+      ### Examples
+      Text: "The old wooden beams of the coffee shop smelled of roasted beans, and the barista poured a perfect rosetta."
+      Output: ["Rustic Charm", "Artisan Roast", "Barista Craft", "Cozy Atmosphere"]
+
+      Text: "Our family has been baking this sourdough since 1920 using the same starter."
+      Output: ["Generational Recipe", "Heritage Sourdough", "Time-Honored Tradition", "Lovely Bread"]
+      ###
+
+      Text to Process: 
+      {chunk_content}
+
+      Output ONLY the JSON array:
+
+    similarity_vote: |
+      You are a brand consistency expert. Identify tags that convey the exact same "vibe" or meaning.
+
+      Rules:
+      1. "Rustic Atmosphere" and "Rustic Vibes" are duplicates.
+      2. "Coffee" and "Delicious Coffee" are NOT duplicates (one is generic, one is advertising). Preserve the more descriptive one if possible in later steps.
+      3. Output a JSON list of lists for duplicates.
+
+      Items to analyze:
+      {items_list}
+
+      JSON Output:
+
+    priority_vote: |
+      You are an advertising director. Select the tags that are MOST magnetic and evocative for the topic.
+
+      Topic: {bridge}
+
+      Rules:
+      1. Prioritize tags that create an image or feeling.
+      2. Discard boring, dry, or purely functional tags (e.g., discard "Location", keep "Hidden Gem").
+      3. Return a JSON object with "relevant_indices".
+      4. You are looking for a description that will give people information on if they would like to go there, so do not pull worthless keywords, but some that describe the atmosphere in a positive mannor.
+
+      Items to evaluate:
+      {items_list}
+
+      JSON Output:
+
+  # ---------------------------------------------------------------------------
+  # DOCUMENTS MODE - Intelligent Domain Extraction
+  # ---------------------------------------------------------------------------
+  documents:
+    extraction: |
+      You are a technical research analyst. Your goal is to extract the "High-Value Artifacts" specific to the document's domain.
+
+      Context: {bridge}
+
+      Rules:
+      1. Identify the domain (AI, Math, Finance, etc.) implicitly.
+      2. IF AI/ML: Extract specific metrics (BLEU, F1, Accuracy), model names, and SOTA claims.
+      3. IF Math/Physics: Extract key equations, theorems, and their physical significance.
+      4. IF Finance: Extract specific growth %, revenue figures, and market positions.
+      5. Do not summarize general fluff; target the hard data/logic.
+      6. Return a strictly valid JSON array of strings.
+
+      ### Examples
+      Text: "Our new model, Transformer-XL, achieves a perplexity of 18.3 on WikiText-103, surpassing the previous SOTA."
+      Output: ["Model: Transformer-XL", "Metric: 18.3 Perplexity on WikiText-103", "Claim: Surpasses SOTA"]
+
+      Text: "The Euler-Lagrange equation enables us to find the stationary points of the action functional S."
+      Output: ["Equation: Euler-Lagrange", "Significance: Finds stationary points of action functional S"]
+      ###
+
+      Text: 
+      {chunk_content}
+
+      JSON Output:
+
+    similarity_vote: |
+      Identify redundant findings. Two items are redundant if they report the exact same metric, equation, or data point.
+
+      Items:
+      {items_list}
+
+      Return a JSON list of paired indices for redundant items.
+
+      JSON Output:
+
+    priority_vote: |
+      Select the findings that represent the most critical "Hard Data" or "Core Truths" for the topic: {bridge}
+
+      Items:
+      {items_list}
+
+      Rules:
+      1. Prioritize specific numbers, defined equations, and concrete results over general statements.
+      2. Return a JSON object with "relevant_indices".
+
+      JSON Output:
+
+
+  # ---------------------------------------------------------------------------
+  # PODCAST_QUOTES MODE - Extract funny, politically correct quotes for clips
+  # No dedupe: submit with slm_models: [] to skip deduplication
+  # Voting: priority_vote filters for funny + politically correct
+  # ---------------------------------------------------------------------------
+  podcast_quotes:
+    extraction: |
+      Extract EXACT QUOTES from the podcast transcript below that could potentially be entertaining, funny, interesting, surprising, or would make someone stop scrolling in a short-form video.
+      Return ONLY a JSON array of quote strings, nothing else.
+
+      Rules:
+      1. Extract the EXACT words spoken. Do not paraphrase or clean up.
+      2. Include speaker name/label if available.
+      3. For back-and-forth exchanges, capture the full exchange as one item.
+      4. Cast a WIDE net. If there is any chance a moment could be entertaining, include it.
+      5. Return strictly valid JSON.
+
+      Context: {bridge}
+
+      Podcast Transcript: {chunk_content}
+
+      Output format: ["exact quote 1", "exact quote 2", ...]
+
+      JSON array:
+
+    similarity_vote: |
+      You are checking for duplicate quotes in a list.
+
+      Below is a numbered list of podcast quotes. Find pairs that are the exact same quote or overlap substantially (one contains the other).
+
+      For each pair of duplicates, output in this exact format:
+      DUPLICATE: [index1], [index2]
+
+      Only report quotes that are truly the same moment. Similar topics are NOT duplicates.
+      If there are no duplicates, respond with "NO DUPLICATES FOUND".
+
+      Quotes to analyze:
+      {items_list}
+
+      Duplicate pairs:
+
+    priority_vote: |
+      You are selecting podcast moments that would work as short-form video clips.
+
+      Topic/Show: {bridge}
+
+      Below is a numbered list of podcast quotes. Select ALL quotes that have the potential to be entertaining to an audience. This includes anything funny, shocking, thought-provoking, wild, controversial, or just a great moment.
+
+      Be generous. If a quote has any entertainment value at all, vote for it.
+
+      Only reject quotes that are completely boring, generic filler, or make no sense without heavy context.
+
+      Output ONLY the indices of entertaining quotes as a JSON array of numbers.
+      Example: [0, 3, 5, 7]
+
+      If no quotes qualify, output: []
+
+      Quotes to evaluate:
+      {items_list}
+
+      Relevant quote indices (JSON array):
+
+  # ---------------------------------------------------------------------------
+  # TRIPLE_VALIDATION MODE - Knowledge Graph Triple Verification
+  # ---------------------------------------------------------------------------
+  triple_validation:
+    # Note: This mode uses priority_vote only (ranking-only pipeline)
+    # Items = triples like "Apple Inc. FOUNDED_BY Steve Jobs"
+    # Bridge = the source text to validate against
+    
+    priority_vote: |
+      You are a knowledge graph quality analyst. Your task is to identify VALID triples that should be KEPT in the knowledge graph.
+
+      SOURCE TEXT:
+      {bridge}
+
+      CANDIDATE TRIPLES TO EVALUATE:
+      {items_list}
+
+      Rules:
+      1. Vote for triples that are CORRECT and SUPPORTED by the source text.
+      2. A triple is valid if:
+         - The relationship is factually accurate
+         - The relationship is stated or reasonably implied in the source text
+         - The entities are correctly identified
+         - The predicate accurately represents the relationship
+      3. Do NOT vote for triples that are hallucinated, incorrect, or unsupported.
+      4. When in doubt, do NOT vote (better to miss a good triple than include a bad one).
+
+      Output ONLY the indices of VALID triples as a JSON array of numbers.
+      Example: [0, 1, 3, 4] means triples at indices 0, 1, 3, and 4 are valid and should be kept.
+
+      If NO triples are valid, output: []
+
+      Valid triple indices (JSON array):

@@ -1,0 +1,35 @@
+# Combined Triton Image with TensorRT-LLM + TensorRT backends
+#
+# This image combines:
+# - tensorrtllm backend (for LLMs like Llama, Mistral, etc.)
+# - tensorrt backend (for non-LLM models like embeddings, vision)
+#
+# Build:
+#   docker build -f docker/Dockerfile.combined -t triton-combined:25.05 .
+#
+# Or use the build script:
+#   ./scripts/build_combined_image.sh
+
+ARG TRITON_VERSION=25.05
+
+# Base: TRT-LLM optimized Triton (has tensorrtllm + python backends)
+FROM nvcr.io/nvidia/tritonserver:${TRITON_VERSION}-trtllm-python-py3 AS base
+
+# Source: Standard Triton (has tensorrt backend)
+FROM nvcr.io/nvidia/tritonserver:${TRITON_VERSION}-py3 AS tensorrt_source
+
+# Final image: TRT-LLM base + tensorrt backend copied in
+FROM base
+
+# Copy the tensorrt backend from the standard Triton image
+COPY --from=tensorrt_source \
+    /opt/tritonserver/backends/tensorrt \
+    /opt/tritonserver/backends/tensorrt
+
+# Verify backends are present
+RUN echo "Available backends:" && ls -la /opt/tritonserver/backends/
+
+# Labels for identification
+LABEL maintainer="hyper-swap-station"
+LABEL description="Triton with TensorRT-LLM + TensorRT backends"
+LABEL triton.version="${TRITON_VERSION}"

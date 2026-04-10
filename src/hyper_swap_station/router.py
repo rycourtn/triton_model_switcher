@@ -22,6 +22,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, Any, Dict
 
+import httpx
 from fastapi import FastAPI, Request, HTTPException, Depends, Header
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -52,6 +53,7 @@ logger = logging.getLogger(__name__)
 
 # Constants
 WARMUP_SENTINEL_FILE = Path("/tmp/warmup_complete")
+SKIP_WARMUP_CHECK = os.environ.get("SKIP_WARMUP_CHECK", "true").lower() in ("true", "1", "yes")
 API_KEY_HEADER = "X-API-KEY"
 EXPECTED_API_KEY = "my-secret-key"
 
@@ -78,6 +80,9 @@ class SystemState:
     
     def check_warmup_status(self) -> bool:
         """Check if warmup has completed by verifying sentinel file exists."""
+        if SKIP_WARMUP_CHECK:
+            self.warmup_complete = True
+            return True
         self.warmup_complete = WARMUP_SENTINEL_FILE.exists()
         return self.warmup_complete
     
@@ -373,21 +378,18 @@ async def _batch_generate_callback(
     """
     Callback for batch scheduler to generate text.
     
-    Assumes the model is already loaded by the scheduler.
+    Calls Triton directly - assumes the model is already loaded by the scheduler.
     """
     try:
-        result = await model_manager.submit_request(
+        # Call Triton directly, bypassing the old queue system
+        result = await model_manager.triton.generate(
             model=model,
             prompt=prompt,
             max_tokens=max_tokens,
-            temperature=temperature,
-            wait_for_result=True
+            temperature=temperature
         )
         
-        if "error" in result:
-            raise Exception(result["error"])
-        
-        return result.get("text", "")
+        return result.text
         
     except Exception as e:
         logger.error(f"Batch generate failed: {e}")
@@ -417,7 +419,7 @@ async def lifespan(app: FastAPI):
             "Health check will return unhealthy until warmup completes."
         )
     
-    # Initialize model manager and start scheduler
+    # Initialize model manager (but don't start the old scheduler - we use batch_scheduler now)
     try:
         await model_manager.initialize()
         
@@ -442,8 +444,9 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Could not check/clear loaded models: {e}")
         
-        model_manager.start_scheduler()
-        logger.info("Model manager initialized and scheduler started")
+        # NOTE: We don't start model_manager.start_scheduler() anymore
+        # All inference now goes through the batch_scheduler via global_batch_queue
+        logger.info("Model manager initialized (using batch scheduler for all inference)")
     except Exception as e:
         logger.error(f"Failed to initialize model manager: {e}")
     
@@ -546,6 +549,7 @@ class InferenceRequestModel(BaseModel):
     prompt: str = Field(..., description="Input prompt for generation")
     max_tokens: int = Field(default=100, ge=1, le=4096, description="Maximum tokens to generate")
     temperature: float = Field(default=0.7, ge=0.0, le=2.0, description="Sampling temperature")
+    callback_url: Optional[str] = Field(default=None, description="URL to POST results when complete")
 
 
 class InferenceResponseModel(BaseModel):
@@ -561,6 +565,29 @@ class InferenceResponseModel(BaseModel):
     processing_time: float = Field(..., description="Time spent processing in seconds")
     queue_time: float = Field(default=0.0, description="Time spent in queue in seconds")
     request_id: Optional[str] = Field(default=None, description="Request identifier")
+
+
+class InferenceSubmitResponse(BaseModel):
+    """Response model for async inference submission."""
+    task_id: str = Field(..., description="Unique task identifier for status polling")
+    model: str = Field(..., description="Target model for inference")
+    status: str = Field(default="queued", description="Current task status")
+    message: str = Field(default="Task submitted to batch queue", description="Status message")
+
+
+class InferenceTaskStatus(BaseModel):
+    """Response model for inference task status."""
+    task_id: str = Field(..., description="Unique task identifier")
+    status: str = Field(..., description="Current status: queued, processing, complete, failed")
+    model: str = Field(..., description="Target model")
+    result: Optional[Dict[str, Any]] = Field(default=None, description="Inference result if complete")
+    error: Optional[str] = Field(default=None, description="Error message if failed")
+    created_at: Optional[str] = Field(default=None, description="When task was created")
+
+
+# Storage for tracking inference tasks submitted via /v1/inference
+# Maps task_id -> {task, result, error, status}
+_inference_tasks: Dict[str, Dict[str, Any]] = {}
 
 
 class StatsResponse(BaseModel):
@@ -664,33 +691,28 @@ async def verify_api_key(x_api_key: Optional[str] = Header(None, alias=API_KEY_H
     return x_api_key
 
 
-@app.post("/v2/models/{model}/generate")
+@app.post("/v2/models/{model}/generate", response_model=InferenceSubmitResponse)
 async def generate(
     model: str,
     request: InferenceRequestModel,
     api_key: str = Depends(verify_api_key)
 ) -> JSONResponse:
     """
-    Generate text using the specified model.
+    Submit an inference request to the global batch queue.
     
-    This endpoint forwards requests to Triton's generate endpoint and returns
-    standardized JSON responses.
+    Returns immediately with a task_id. Use GET /v1/inference/{task_id} to poll
+    for results or provide a callback_url in the request to receive results via POST.
+    
+    This endpoint uses the same batch queue as pipeline jobs, ensuring:
+    - Efficient model batching (all requests for same model processed together)
+    - No conflicts between inference and pipeline requests
+    - Minimal model swaps
     
     Requirements: 7.1 - Forward requests to Triton's /v2/models/{model}/generate endpoint
     Requirements: 7.2 - Return standard JSON responses without streaming
     Requirements: 7.3 - Maintain response format consistency across different models
     Requirements: 7.4 - Return appropriate HTTP status codes with error details
-    
-    Args:
-        model: Target model name (from URL path)
-        request: Inference request parameters
-        api_key: Validated API key from header
-        
-    Returns:
-        Standardized inference response
     """
-    request_id = None
-    
     # Check if system is ready
     if not system_state.update_ready_state():
         return ResponseHandler.service_unavailable_error(
@@ -699,120 +721,72 @@ async def generate(
         )
     
     try:
-        result = await model_manager.submit_request(
+        # Submit to global batch queue (same queue as pipeline jobs)
+        task = await global_batch_queue.submit(
+            job_id="inference",
             model=model,
             prompt=request.prompt,
             max_tokens=request.max_tokens,
-            temperature=request.temperature,
-            wait_for_result=True
+            temperature=request.temperature
         )
         
-        request_id = result.get("request_id")
+        # Store task for status tracking
+        _inference_tasks[task.task_id] = {
+            "task": task,
+            "model": model,
+            "prompt": request.prompt,
+            "status": "queued",
+            "result": None,
+            "error": None,
+            "created_at": task.created_at.isoformat(),
+            "callback_url": request.callback_url
+        }
         
-        # Check for error in result
-        if "error" in result:
-            error_msg = result["error"]
-            error_code = result.get("error_code", "")
-            retry_after = result.get("retry_after")
-            
-            # Handle specific error codes from model manager
-            if error_code == "QUEUE_OVERFLOW":
-                return ResponseHandler.queue_overflow_error(
-                    queue_depth=result.get("queue_depth", 0),
-                    max_queue_size=result.get("max_queue_size", 100),
-                    request_id=request_id,
-                    retry_after=retry_after or 30
-                )
-            elif error_code == "GPU_MEMORY_EXHAUSTED":
-                return ResponseHandler.gpu_memory_error(
-                    model=model,
-                    request_id=request_id,
-                    retry_after=retry_after or 60
-                )
-            elif error_code == "MODEL_LOAD_FAILED":
-                return ResponseHandler.model_load_error(
-                    model=model,
-                    reason=error_msg,
-                    request_id=request_id
-                )
-            # Fallback to detecting error types from message
-            elif "memory" in error_msg.lower() or "oom" in error_msg.lower():
-                return ResponseHandler.gpu_memory_error(
-                    model=model,
-                    request_id=request_id
-                )
-            elif "load" in error_msg.lower():
-                return ResponseHandler.model_load_error(
-                    model=model,
-                    reason=error_msg,
-                    request_id=request_id
-                )
-            else:
-                return ResponseHandler.inference_error(
-                    model=model,
-                    reason=error_msg,
-                    request_id=request_id
-                )
+        # Start background task to wait for result and update status
+        asyncio.create_task(_wait_for_inference_result(task.task_id, task))
         
-        # Return standardized success response
-        return ResponseHandler.inference_response(
-            text=result.get("text", ""),
-            model=result.get("model", model),
-            tokens_generated=result.get("tokens_generated", 0),
-            processing_time=result.get("processing_time", 0.0),
-            queue_time=result.get("queue_time", 0.0),
-            request_id=request_id
+        logger.info(f"Inference task {task.task_id} submitted for model '{model}'" +
+                   (f" with callback to {request.callback_url}" if request.callback_url else ""))
+        
+        return JSONResponse(
+            status_code=202,
+            content={
+                "task_id": task.task_id,
+                "model": model,
+                "status": "queued",
+                "message": "Task submitted to batch queue." +
+                          (" Results will be POSTed to callback_url." if request.callback_url
+                           else " Poll GET /v1/inference/{task_id} for results.")
+            }
         )
         
-    except ModelLoadError as e:
-        logger.error(f"Model load error for '{model}': {e}")
-        return ResponseHandler.model_load_error(
-            model=model,
-            reason=str(e),
-            request_id=request_id
-        )
-    except InferenceError as e:
-        logger.error(f"Inference error for model '{model}': {e}")
-        error_msg = str(e).lower()
-        # Check for GPU memory errors
-        if "memory" in error_msg or "oom" in error_msg or "cuda" in error_msg:
-            return ResponseHandler.gpu_memory_error(
-                model=model,
-                request_id=request_id
-            )
-        return ResponseHandler.inference_error(
-            model=model,
-            reason=str(e),
-            request_id=request_id
-        )
-    except InferenceException as e:
-        # Handle custom inference exceptions
-        logger.error(f"Inference exception for model '{model}': {e}")
-        return e.to_response()
     except Exception as e:
-        logger.error(f"Unexpected error during inference: {e}")
+        logger.error(f"Error submitting inference task: {e}")
         return ResponseHandler.internal_error(
-            message=f"Internal server error: {str(e)}",
-            request_id=request_id
+            message=f"Failed to submit inference task: {str(e)}"
         )
 
 
-@app.post("/v1/inference")
+@app.post("/v1/inference", response_model=InferenceSubmitResponse)
 async def inference(
     request: InferenceRequestModel,
     api_key: str = Depends(verify_api_key)
 ) -> JSONResponse:
     """
-    Inference endpoint that accepts model in request body.
+    Submit an inference request to the global batch queue.
     
-    This is an alternative to /v2/models/{model}/generate that takes
-    the model name from the request body instead of the URL path.
+    Returns immediately with a task_id. Use GET /v1/inference/{task_id} to poll
+    for results or provide a callback_url in the request to receive results via POST.
+    
+    This endpoint uses the same batch queue as pipeline jobs, ensuring:
+    - Efficient model batching (all requests for same model processed together)
+    - No conflicts between inference and pipeline requests
+    - Minimal model swaps
     
     Requirements: 7.1 - Forward requests to Triton's /v2/models/{model}/generate endpoint
     Requirements: 7.2 - Return standard JSON responses without streaming
     Requirements: 7.3 - Maintain response format consistency across different models
     """
-    request_id = None
     model = request.model
     
     # Check if system is ready
@@ -823,98 +797,144 @@ async def inference(
         )
     
     try:
-        result = await model_manager.submit_request(
+        # Submit to global batch queue (same queue as pipeline jobs)
+        task = await global_batch_queue.submit(
+            job_id="inference",  # Use "inference" as job_id for direct inference calls
             model=model,
             prompt=request.prompt,
             max_tokens=request.max_tokens,
-            temperature=request.temperature,
-            wait_for_result=True
+            temperature=request.temperature
         )
         
-        request_id = result.get("request_id")
+        # Store task for status tracking
+        _inference_tasks[task.task_id] = {
+            "task": task,
+            "model": model,
+            "prompt": request.prompt,
+            "status": "queued",
+            "result": None,
+            "error": None,
+            "created_at": task.created_at.isoformat(),
+            "callback_url": request.callback_url
+        }
         
-        # Check for error in result
-        if "error" in result:
-            error_msg = result["error"]
-            error_code = result.get("error_code", "")
-            retry_after = result.get("retry_after")
-            
-            if error_code == "QUEUE_OVERFLOW":
-                return ResponseHandler.queue_overflow_error(
-                    queue_depth=result.get("queue_depth", 0),
-                    max_queue_size=result.get("max_queue_size", 100),
-                    request_id=request_id,
-                    retry_after=retry_after or 30
-                )
-            elif error_code == "GPU_MEMORY_EXHAUSTED":
-                return ResponseHandler.gpu_memory_error(
-                    model=model,
-                    request_id=request_id,
-                    retry_after=retry_after or 60
-                )
-            elif error_code == "MODEL_LOAD_FAILED":
-                return ResponseHandler.model_load_error(
-                    model=model,
-                    reason=error_msg,
-                    request_id=request_id
-                )
-            elif "memory" in error_msg.lower() or "oom" in error_msg.lower():
-                return ResponseHandler.gpu_memory_error(
-                    model=model,
-                    request_id=request_id
-                )
-            elif "load" in error_msg.lower():
-                return ResponseHandler.model_load_error(
-                    model=model,
-                    reason=error_msg,
-                    request_id=request_id
-                )
-            else:
-                return ResponseHandler.inference_error(
-                    model=model,
-                    reason=error_msg,
-                    request_id=request_id
-                )
+        # Start background task to wait for result and update status
+        asyncio.create_task(_wait_for_inference_result(task.task_id, task))
         
-        # Return standardized success response
-        return ResponseHandler.inference_response(
-            text=result.get("text", ""),
-            model=result.get("model", model),
-            tokens_generated=result.get("tokens_generated", 0),
-            processing_time=result.get("processing_time", 0.0),
-            queue_time=result.get("queue_time", 0.0),
-            request_id=request_id
+        logger.info(f"Inference task {task.task_id} submitted for model '{model}'" + 
+                   (f" with callback to {request.callback_url}" if request.callback_url else ""))
+        
+        return JSONResponse(
+            status_code=202,  # Accepted
+            content={
+                "task_id": task.task_id,
+                "model": model,
+                "status": "queued",
+                "message": "Task submitted to batch queue." + 
+                          (" Results will be POSTed to callback_url." if request.callback_url 
+                           else " Poll GET /v1/inference/{task_id} for results.")
+            }
         )
         
-    except ModelLoadError as e:
-        logger.error(f"Model load error for '{model}': {e}")
-        return ResponseHandler.model_load_error(
-            model=model,
-            reason=str(e),
-            request_id=request_id
-        )
-    except InferenceError as e:
-        logger.error(f"Inference error for model '{model}': {e}")
-        error_msg = str(e).lower()
-        if "memory" in error_msg or "oom" in error_msg or "cuda" in error_msg:
-            return ResponseHandler.gpu_memory_error(
-                model=model,
-                request_id=request_id
-            )
-        return ResponseHandler.inference_error(
-            model=model,
-            reason=str(e),
-            request_id=request_id
-        )
-    except InferenceException as e:
-        logger.error(f"Inference exception for model '{model}': {e}")
-        return e.to_response()
     except Exception as e:
-        logger.error(f"Unexpected error during inference: {e}")
+        logger.error(f"Error submitting inference task: {e}")
         return ResponseHandler.internal_error(
-            message=f"Internal server error: {str(e)}",
-            request_id=request_id
+            message=f"Failed to submit inference task: {str(e)}"
         )
+
+
+async def _send_callback(task_id: str, callback_url: str, payload: Dict[str, Any]) -> None:
+    """Send inference result to callback URL."""
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(
+                callback_url,
+                json=payload,
+                headers={"Content-Type": "application/json"}
+            )
+            if response.status_code >= 400:
+                logger.warning(f"Task {task_id}: Callback to {callback_url} returned {response.status_code}")
+            else:
+                logger.info(f"Task {task_id}: Callback sent to {callback_url}")
+    except Exception as e:
+        logger.error(f"Task {task_id}: Failed to send callback to {callback_url}: {e}")
+
+
+async def _wait_for_inference_result(task_id: str, task) -> None:
+    """Background task to wait for inference result, update status, and send callback."""
+    task_info = _inference_tasks.get(task_id)
+    if not task_info:
+        return
+    
+    try:
+        task_info["status"] = "processing"
+        result = await task.future
+        task_info["status"] = "complete"
+        task_info["result"] = {
+            "text": result,
+            "model": task_info["model"],
+        }
+        logger.info(f"Inference task {task_id} completed successfully")
+        
+        # Send callback if URL was provided
+        if task_info.get("callback_url"):
+            await _send_callback(task_id, task_info["callback_url"], {
+                "task_id": task_id,
+                "status": "complete",
+                "prompt": task_info.get("prompt"),
+                "model": task_info["model"],
+                "result": task_info["result"],
+                "error": None
+            })
+            
+    except Exception as e:
+        task_info["status"] = "failed"
+        task_info["error"] = str(e)
+        logger.error(f"Inference task {task_id} failed: {e}")
+        
+        # Send callback with error if URL was provided
+        if task_info.get("callback_url"):
+            await _send_callback(task_id, task_info["callback_url"], {
+                "task_id": task_id,
+                "status": "failed",
+                "prompt": task_info.get("prompt"),
+                "model": task_info["model"],
+                "result": None,
+                "error": str(e)
+            })
+
+
+@app.get("/v1/inference/{task_id}", response_model=InferenceTaskStatus)
+async def get_inference_status(
+    task_id: str,
+    api_key: str = Depends(verify_api_key)
+) -> JSONResponse:
+    """
+    Get the status and result of an inference task.
+    
+    Poll this endpoint after submitting via POST /v1/inference to get results.
+    
+    Returns:
+        - status: queued, processing, complete, or failed
+        - result: inference result if complete
+        - error: error message if failed
+    """
+    if task_id not in _inference_tasks:
+        raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+    
+    task_info = _inference_tasks[task_id]
+    
+    return JSONResponse(
+        status_code=200,
+        content={
+            "task_id": task_id,
+            "status": task_info["status"],
+            "model": task_info["model"],
+            "result": task_info["result"],
+            "error": task_info["error"],
+            "created_at": task_info["created_at"]
+        }
+    )
 
 
 @app.post("/admin/unload")

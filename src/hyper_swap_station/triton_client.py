@@ -264,12 +264,15 @@ class TritonClient:
         bls_to_trt_mapping = {
             "llama_bls": "Llama_3_1_8B_Instruct_trt",
             "mistral_bls": "Mistral_7B_Instruct_v0_3_trt",
-            "qwen_bls": "Qwen2_5_7B_Instruct_trt",
+            "Qwen2_5_7B_Instruct_bls": "Qwen2_5_7B_Instruct_trt",
             "Qwen2_5_7B_Instruct_bls": "Qwen2_5_7B_Instruct_trt",
             "phi_bls": "Phi_3_small_8k_instruct_trt",
             "Phi_3_small_8k_instruct_bls": "Phi_3_small_8k_instruct_trt",
             "gemma_bls": "gemma_2_9b_it_trt",
             "gemma_2_9b_it_bls": "gemma_2_9b_it_trt",
+            "triplex_bls": "triplex_trt",
+            # 16K context models
+            "Llama_3_1_8B_Instruct_16k_bls": "Llama_3_1_8B_Instruct_16k_trt",
         }
         
         trt_model_name = bls_to_trt_mapping.get(bls_model_name)
@@ -846,6 +849,203 @@ class TritonClient:
                 metrics["gpu_memory"] = f"{used_gb:.1f}GB"
         
         return metrics
+    
+    # =========================================================================
+    # TensorRT Backend Inference (for non-LLM models)
+    # =========================================================================
+    
+    async def infer_trt(
+        self,
+        model: str,
+        inputs: Dict[str, Any],
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Send an inference request to a TensorRT model via /v2/models/{model}/infer.
+        
+        This is for non-LLM models (embedding, vision, etc.) using the tensorrt backend.
+        For LLM models, use the generate() method instead.
+        
+        Args:
+            model: Target model name
+            inputs: Dictionary of input tensors {name: data}
+            request_id: Optional request identifier
+            
+        Returns:
+            Dictionary with output tensors
+            
+        Raises:
+            InferenceError: If inference fails
+        """
+        await self.initialize()
+        
+        start_time = time.time()
+        endpoint = f"/v2/models/{model}/infer"
+        
+        # Build Triton inference request format
+        # https://github.com/triton-inference-server/server/blob/main/docs/protocol/extension_binary_data.md
+        triton_inputs = []
+        for name, data in inputs.items():
+            import numpy as np
+            if not isinstance(data, np.ndarray):
+                data = np.array(data)
+            
+            triton_inputs.append({
+                "name": name,
+                "shape": list(data.shape),
+                "datatype": self._numpy_to_triton_dtype(data.dtype),
+                "data": data.flatten().tolist(),
+            })
+        
+        payload = {
+            "inputs": triton_inputs,
+        }
+        
+        if request_id:
+            payload["id"] = request_id
+        
+        logger.debug(f"Sending TRT inference request to {endpoint} for model '{model}'")
+        
+        try:
+            response = await self._http_client.post(
+                endpoint,
+                json=payload,
+                timeout=httpx.Timeout(
+                    connect=30.0,
+                    read=120.0,
+                    write=30.0,
+                    pool=30.0
+                )
+            )
+            response.raise_for_status()
+            
+            response_data = response.json()
+            processing_time = time.time() - start_time
+            
+            # Parse outputs
+            outputs = {}
+            for output in response_data.get("outputs", []):
+                name = output["name"]
+                shape = output["shape"]
+                data = output["data"]
+                
+                import numpy as np
+                dtype = self._triton_to_numpy_dtype(output["datatype"])
+                outputs[name] = np.array(data, dtype=dtype).reshape(shape)
+            
+            logger.info(
+                f"TRT inference completed for model '{model}' in {processing_time:.3f}s"
+            )
+            
+            return {
+                "outputs": outputs,
+                "model": model,
+                "processing_time": processing_time,
+                "request_id": request_id,
+            }
+            
+        except httpx.HTTPStatusError as e:
+            error_msg = f"TRT inference failed with status {e.response.status_code}: {e.response.text}"
+            logger.error(error_msg)
+            raise InferenceError(error_msg) from e
+        except Exception as e:
+            error_msg = f"TRT inference failed: {e}"
+            logger.error(error_msg)
+            raise InferenceError(error_msg) from e
+    
+    def _numpy_to_triton_dtype(self, dtype) -> str:
+        """Convert numpy dtype to Triton datatype string."""
+        import numpy as np
+        mapping = {
+            np.float32: "FP32",
+            np.float16: "FP16",
+            np.float64: "FP64",
+            np.int32: "INT32",
+            np.int64: "INT64",
+            np.int16: "INT16",
+            np.int8: "INT8",
+            np.uint8: "UINT8",
+            np.bool_: "BOOL",
+        }
+        return mapping.get(dtype.type, "FP32")
+    
+    def _triton_to_numpy_dtype(self, triton_dtype: str):
+        """Convert Triton datatype string to numpy dtype."""
+        import numpy as np
+        mapping = {
+            "FP32": np.float32,
+            "FP16": np.float16,
+            "FP64": np.float64,
+            "INT32": np.int32,
+            "INT64": np.int64,
+            "INT16": np.int16,
+            "INT8": np.int8,
+            "UINT8": np.uint8,
+            "BOOL": np.bool_,
+        }
+        return mapping.get(triton_dtype, np.float32)
+    
+    async def embed(
+        self,
+        model: str,
+        texts: list[str],
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Get embeddings from a TensorRT embedding model.
+        
+        Convenience method that handles tokenization and calls infer_trt().
+        
+        Args:
+            model: Target embedding model name
+            texts: List of texts to embed
+            request_id: Optional request identifier
+            
+        Returns:
+            Dictionary with embeddings array
+            
+        Raises:
+            InferenceError: If inference fails
+        """
+        try:
+            from transformers import AutoTokenizer
+            import numpy as np
+        except ImportError:
+            raise InferenceError("transformers package required for embedding. Run: uv add transformers")
+        
+        # Load tokenizer (cached after first load)
+        # TODO: Cache tokenizers properly
+        tokenizer = AutoTokenizer.from_pretrained(f"sentence-transformers/{model.replace('_trt', '').replace('_', '-')}")
+        
+        # Tokenize
+        encoded = tokenizer(
+            texts,
+            padding=True,
+            truncation=True,
+            max_length=128,
+            return_tensors="np",
+        )
+        
+        inputs = {
+            "input_ids": encoded["input_ids"].astype(np.int64),
+            "attention_mask": encoded["attention_mask"].astype(np.int64),
+        }
+        
+        result = await self.infer_trt(model, inputs, request_id)
+        
+        # Mean pooling over sequence dimension
+        embeddings = result["outputs"].get("last_hidden_state")
+        if embeddings is not None:
+            # Apply attention mask for proper mean pooling
+            mask = inputs["attention_mask"][:, :, np.newaxis]
+            embeddings = (embeddings * mask).sum(axis=1) / mask.sum(axis=1)
+        
+        return {
+            "embeddings": embeddings,
+            "model": model,
+            "processing_time": result["processing_time"],
+            "request_id": request_id,
+        }
 
 
 # Global client instance

@@ -26,6 +26,7 @@ from datetime import datetime
 from typing import Optional, Callable, Awaitable
 
 from .similarity_vote import DeduplicatedList, MasterListItem
+from .prompt_loader import get_priority_vote_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -75,22 +76,6 @@ class PriorityVoteSystem:
     - await_vote_results(): Wait for all futures and tally votes
     - rank_batch(): Convenience method that does both
     """
-    
-    DEFAULT_PROMPT_TEMPLATE = """You are evaluating information relevance.
-
-Context: {bridge}
-
-Below is a numbered list of extracted points. Select ALL items that are relevant to the context above.
-
-Output ONLY the indices of relevant items as a JSON array of numbers.
-Example: [0, 3, 5, 7]
-
-If no items are relevant, output: []
-
-Items to evaluate:
-{items_list}
-
-Relevant item indices (JSON array):"""
 
     def __init__(
         self,
@@ -119,7 +104,7 @@ Relevant item indices (JSON array):"""
         # New batch queue callback
         self._submit_task_callback: Optional[Callable[[str, str, str, int, float], Awaitable[asyncio.Future]]] = None
         
-        self._prompt_template = self.DEFAULT_PROMPT_TEMPLATE
+        self._prompt_template = get_priority_vote_prompt()
     
     @property
     def ranking_model(self) -> str:
@@ -158,34 +143,52 @@ Relevant item indices (JSON array):"""
     
     def _build_voting_prompt(self, items: list[MasterListItem], bridge: str) -> str:
         items_list = self._build_items_list(items)
-        return self._prompt_template.format(bridge=bridge, items_list=items_list)
+        prompt = self._prompt_template.format(bridge=bridge, items_list=items_list)
+        logger.info(f"=== PRIORITY VOTE PROMPT ===\n{prompt}\n=== END PROMPT ==="[:2000])
+        return prompt
     
     def _parse_vote_response(self, response: str, max_index: int) -> list[int]:
+        logger.info(f"=== RAW MODEL RESPONSE ===\n{response}\n=== END RESPONSE ===")
         if not response:
             return []
         
         voted_indices: list[int] = []
         
-        bracket_start = response.find('[')
-        if bracket_start != -1:
+        # Find the LAST JSON array in response (models may echo prompt containing [0], [1], etc.)
+        last_bracket_start = -1
+        last_bracket_end = -1
+        search_start = 0
+        while True:
+            bracket_start = response.find('[', search_start)
+            if bracket_start == -1:
+                break
             depth = 0
+            found_end = False
             for i, char in enumerate(response[bracket_start:], bracket_start):
                 if char == '[':
                     depth += 1
                 elif char == ']':
                     depth -= 1
                     if depth == 0:
-                        try:
-                            json_str = response[bracket_start:i+1]
-                            parsed = json.loads(json_str)
-                            if isinstance(parsed, list):
-                                for item in parsed:
-                                    if isinstance(item, int) and 0 <= item <= max_index:
-                                        if item not in voted_indices:
-                                            voted_indices.append(item)
-                        except json.JSONDecodeError:
-                            pass
+                        last_bracket_start = bracket_start
+                        last_bracket_end = i
+                        search_start = i + 1
+                        found_end = True
                         break
+            if not found_end:
+                break
+        
+        if last_bracket_start != -1:
+            try:
+                json_str = response[last_bracket_start:last_bracket_end+1]
+                parsed = json.loads(json_str)
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        if isinstance(item, int) and 0 <= item <= max_index:
+                            if item not in voted_indices:
+                                voted_indices.append(item)
+            except json.JSONDecodeError:
+                pass
         
         if not voted_indices:
             numbers = re.findall(r'\b(\d+)\b', response)

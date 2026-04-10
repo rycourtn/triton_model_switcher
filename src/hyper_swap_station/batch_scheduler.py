@@ -19,6 +19,18 @@ from typing import Optional, Callable, Awaitable, Dict, Any
 
 from .global_batch_queue import GlobalBatchQueue, InferenceTask, global_batch_queue
 
+# Set up file logging for batch scheduler
+batch_logger = logging.getLogger("batch_scheduler")
+batch_logger.setLevel(logging.INFO)
+
+# Add file handler if not already present
+if not any(isinstance(h, logging.FileHandler) for h in batch_logger.handlers):
+    file_handler = logging.FileHandler("batch_scheduler.log", mode="a")
+    file_handler.setFormatter(logging.Formatter(
+        "%(asctime)s - %(levelname)s - %(message)s"
+    ))
+    batch_logger.addHandler(file_handler)
+
 logger = logging.getLogger(__name__)
 
 
@@ -139,16 +151,19 @@ class BatchScheduler:
                 await self._unload_model()
             
             logger.info(f"Loading model '{model}'...")
+            batch_logger.info(f"MODEL_LOAD_START: {model}")
             
             if self._load_model_callback:
                 success = await self._load_model_callback(model)
                 if not success:
                     logger.error(f"Failed to load model '{model}'")
+                    batch_logger.error(f"MODEL_LOAD_FAILED: {model}")
                     return False
             
             self._current_model = model
             self._model_loads += 1
             logger.info(f"Model '{model}' loaded successfully")
+            batch_logger.info(f"MODEL_LOAD_SUCCESS: {model} (total loads: {self._model_loads})")
             return True
             
         finally:
@@ -167,15 +182,18 @@ class BatchScheduler:
         
         try:
             logger.info(f"Unloading model '{model}'...")
+            batch_logger.info(f"MODEL_UNLOAD_START: {model}")
             
             if self._unload_model_callback:
                 success = await self._unload_model_callback()
                 if not success:
                     logger.error(f"Failed to unload model '{model}'")
+                    batch_logger.error(f"MODEL_UNLOAD_FAILED: {model}")
                     return False
             
             self._current_model = None
             logger.info(f"Model '{model}' unloaded")
+            batch_logger.info(f"MODEL_UNLOAD_SUCCESS: {model}")
             return True
             
         finally:
@@ -212,6 +230,7 @@ class BatchScheduler:
     async def _process_batch(self, model: str, tasks: list[InferenceTask]) -> None:
         """Process a batch of tasks for a single model."""
         logger.info(f"Processing batch of {len(tasks)} tasks for model '{model}'")
+        batch_logger.info(f"BATCH_START: model={model}, tasks={len(tasks)}")
         
         async with self._lock:
             self._state = BatchSchedulerState.PROCESSING
@@ -237,6 +256,7 @@ class BatchScheduler:
             self._queue.stats.record_batch(model, len(tasks))
             
             logger.info(f"Batch complete: {len(tasks)} tasks for model '{model}'")
+            batch_logger.info(f"BATCH_COMPLETE: model={model}, tasks={len(tasks)}, total_batches={self._batches_processed}")
             
         finally:
             async with self._lock:
@@ -274,6 +294,7 @@ class BatchScheduler:
     async def run(self) -> None:
         """Run the scheduler loop continuously."""
         logger.info("Batch scheduler started")
+        batch_logger.info("SCHEDULER_START")
         self._stop_event.clear()
         
         while not self._stop_event.is_set():
@@ -288,6 +309,7 @@ class BatchScheduler:
                 break
             except Exception as e:
                 logger.error(f"Batch scheduler error: {e}")
+                batch_logger.error(f"SCHEDULER_ERROR: {e}")
                 await asyncio.sleep(1.0)
         
         # Cleanup: unload model on shutdown
@@ -295,6 +317,7 @@ class BatchScheduler:
             await self._unload_model()
         
         logger.info("Batch scheduler stopped")
+        batch_logger.info(f"SCHEDULER_STOP: batches={self._batches_processed}, tasks={self._tasks_processed}, model_loads={self._model_loads}")
     
     def start(self) -> asyncio.Task:
         """Start the scheduler as a background task."""

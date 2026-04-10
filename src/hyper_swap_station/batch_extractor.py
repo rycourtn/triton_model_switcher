@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import Optional, Callable, Awaitable
 
 from .chunker import Chunk
+from .prompt_loader import get_extraction_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -63,17 +64,6 @@ class BatchExtractor:
     Submits ALL extraction tasks to the global queue immediately,
     then awaits all futures before returning results.
     """
-    
-    DEFAULT_PROMPT_TEMPLATE = """Extract descriptive tags from the text below that are relevant to the given context.
-Return ONLY a JSON array of tag strings, nothing else.
-
-Context: {bridge}
-
-Text: {chunk_content}
-
-Output format: ["tag 1", "tag 2", ...]
-
-JSON array:"""
 
     def __init__(
         self,
@@ -88,7 +78,7 @@ JSON array:"""
         
         self._models = list(models)
         self._bridge = bridge.strip()
-        self._prompt_template = prompt_template or self.DEFAULT_PROMPT_TEMPLATE
+        self._prompt_template = prompt_template or get_extraction_prompt()
         
         # Callback to submit tasks to the global batch queue
         # Signature: (job_id, model, prompt, max_tokens, temperature) -> Future
@@ -135,33 +125,47 @@ JSON array:"""
         points: list[str] = []
         seen: set[str] = set()
         
-        # Try to find JSON array using bracket depth matching
-        bracket_start = response.find('[')
-        if bracket_start != -1:
+        # Find the LAST JSON array in response (models may echo prompt)
+        last_bracket_start = -1
+        last_bracket_end = -1
+        search_start = 0
+        while True:
+            bracket_start = response.find('[', search_start)
+            if bracket_start == -1:
+                break
             depth = 0
+            found_end = False
             for i, char in enumerate(response[bracket_start:], bracket_start):
                 if char == '[':
                     depth += 1
                 elif char == ']':
                     depth -= 1
                     if depth == 0:
-                        try:
-                            json_str = response[bracket_start:i+1]
-                            parsed = json.loads(json_str)
-                            if isinstance(parsed, list):
-                                for item in parsed:
-                                    if isinstance(item, str) and len(item.strip()) >= 5:
-                                        point = item.strip()
-                                        normalized = point.lower()
-                                        if normalized not in seen:
-                                            seen.add(normalized)
-                                            points.append(point)
-                                if points:
-                                    logger.info(f"Parsed {len(points)} points from JSON array")
-                                    return points
-                        except json.JSONDecodeError as e:
-                            logger.debug(f"JSON parse failed: {e}")
+                        last_bracket_start = bracket_start
+                        last_bracket_end = i
+                        search_start = i + 1
+                        found_end = True
                         break
+            if not found_end:
+                break
+        
+        if last_bracket_start != -1:
+            try:
+                json_str = response[last_bracket_start:last_bracket_end+1]
+                parsed = json.loads(json_str)
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        if isinstance(item, str) and len(item.strip()) >= 5:
+                            point = item.strip()
+                            normalized = point.lower()
+                            if normalized not in seen:
+                                seen.add(normalized)
+                                points.append(point)
+                    if points:
+                        logger.info(f"Parsed {len(points)} points from JSON array")
+                        return points
+            except json.JSONDecodeError as e:
+                logger.debug(f"JSON parse failed: {e}")
         
         # Check for "no results" responses
         lower_response = response.lower()

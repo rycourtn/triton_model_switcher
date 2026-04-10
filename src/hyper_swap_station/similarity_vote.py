@@ -25,6 +25,7 @@ from datetime import datetime
 from typing import Optional, Callable, Awaitable
 
 from .ensemble_extractor import MasterList, MasterListItem
+from .prompt_loader import get_similarity_vote_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -90,22 +91,6 @@ class SimilarityVoteSystem:
     - await_vote_results(): Wait for all futures and collect votes
     - deduplicate_batch(): Convenience method that does both
     """
-    
-    DEFAULT_PROMPT_TEMPLATE = """You are an expert at identifying semantically equivalent statements.
-
-Below is a numbered list of extracted points. Your task is to identify pairs of items that express the same meaning or information, even if worded differently.
-
-For each pair of duplicates you find, output them in this exact format:
-DUPLICATE: [index1], [index2]
-
-Only report pairs that are truly semantically equivalent - they convey the same core information.
-Do not report pairs that are merely related or on the same topic.
-If there are no duplicates, respond with "NO DUPLICATES FOUND".
-
-Items to analyze:
-{items_list}
-
-Duplicate pairs:"""
 
     def __init__(
         self,
@@ -127,7 +112,7 @@ Duplicate pairs:"""
         # New batch queue callback
         self._submit_task_callback: Optional[Callable[[str, str, str, int, float], Awaitable[asyncio.Future]]] = None
         
-        self._prompt_template = self.DEFAULT_PROMPT_TEMPLATE
+        self._prompt_template = get_similarity_vote_prompt()
     
     @property
     def slm_models(self) -> list[str]:
